@@ -146,6 +146,7 @@ const (
 	S3Buckets         = "s3_buckets"
 	S3AccessKeyId     = "s3_access_key_id"
 	S3SecretAccessKey = "s3_secret_access_key"
+	S3AccessKeys      = "s3_access_keys"
 
 	// qbittorrent
 	QbittorrentUrl      = "qbittorrent_url"

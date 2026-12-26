@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
-	"path"
 	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -104,58 +103,4 @@ func prefixParser(p *gofakes3.Prefix) (path, remaining string) {
 		return "", p.Prefix
 	}
 	return p.Prefix[:idx], p.Prefix[idx+1:]
-}
-
-func authlistResolver() map[string]string {
-	s3accesskeyid := setting.GetStr(conf.S3AccessKeyId)
-	s3secretaccesskey := setting.GetStr(conf.S3SecretAccessKey)
-	if s3accesskeyid == "" && s3secretaccesskey == "" {
-		return nil
-	}
-	authList := make(map[string]string)
-	authList[s3accesskeyid] = s3secretaccesskey
-	return authList
-}
-
-func resolveBucketObjectPath(bucketPath, objectName string) (string, error) {
-	if objectName == "" {
-		return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "invalid object key")
-	}
-	for _, seg := range strings.Split(strings.ReplaceAll(objectName, "\\", "/"), "/") {
-		if seg == "." || seg == ".." {
-			return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "path traversal is not allowed")
-		}
-	}
-	root := path.Clean("/" + strings.TrimPrefix(bucketPath, "/"))
-	fp := path.Join(root, objectName)
-	if root == "/" {
-		if fp == "/" || !strings.HasPrefix(fp, "/") {
-			return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "invalid object key")
-		}
-		return fp, nil
-	}
-	if !strings.HasPrefix(fp, root+"/") {
-		return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "path traversal is not allowed")
-	}
-	return fp, nil
-}
-
-func resolveBucketPrefixPath(bucketPath, prefixPath string) (string, error) {
-	for _, seg := range strings.Split(strings.ReplaceAll(prefixPath, "\\", "/"), "/") {
-		if seg == ".." {
-			return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "path traversal is not allowed")
-		}
-	}
-	root := path.Clean("/" + strings.TrimPrefix(bucketPath, "/"))
-	fp := path.Join(root, prefixPath)
-	if root == "/" {
-		if !strings.HasPrefix(fp, "/") {
-			return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "invalid prefix")
-		}
-		return fp, nil
-	}
-	if fp != root && !strings.HasPrefix(fp, root+"/") {
-		return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "path traversal is not allowed")
-	}
-	return fp, nil
 }

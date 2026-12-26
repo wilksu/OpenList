@@ -48,22 +48,33 @@ type s3Backend struct {
 
 // newBackend creates a new SimpleBucketBackend.
 func newBackend() gofakes3.Backend {
+	return newBackendWithContext(context.Background())
+}
+
+func newBackendWithContext(ctx context.Context) gofakes3.Backend {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b := &s3Backend{
 		uploads: new(sync.Map),
 		listDir: getDirEntries,
 	}
-	b.startReaper(context.Background())
+	b.startReaper(ctx)
 	return b
 }
 
-// ListBuckets always returns the default bucket.
+// ListBuckets returns the buckets visible to the authenticated S3 credential.
 func (b *s3Backend) ListBuckets(ctx context.Context) ([]gofakes3.BucketInfo, error) {
 	buckets, err := getAndParseBuckets()
 	if err != nil {
 		return nil, err
 	}
+	key := s3AccessKeyFromContext(ctx)
 	var response []gofakes3.BucketInfo
 	for _, b := range buckets {
+		if !allowsBucket(key, b.Name) {
+			continue
+		}
 		node, _ := fs.Get(ctx, b.Path, &fs.GetArgs{})
 		var modTime time.Time
 		if node != nil {
@@ -508,8 +519,11 @@ func (b *s3Backend) DeleteBucket(ctx context.Context, name string) error {
 	return gofakes3.ErrNotImplemented
 }
 
-// BucketExists checks if the bucket exists.
+// BucketExists checks if the bucket exists and is visible to the caller's key.
 func (b *s3Backend) BucketExists(ctx context.Context, name string) (exists bool, err error) {
+	if !allowsBucket(s3AccessKeyFromContext(ctx), name) {
+		return false, nil
+	}
 	buckets, err := getAndParseBuckets()
 	if err != nil {
 		return false, err
@@ -542,6 +556,11 @@ func storageSupportsNativeCopy(s driver.Driver) bool {
 // via GetObject + PutObject so an existing destination is never deleted before
 // the new copy succeeds.
 func (b *s3Backend) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string, meta map[string]string) (result gofakes3.CopyObjectResult, err error) {
+	if key := s3AccessKeyFromContext(ctx); key != nil {
+		if key.ReadOnly || !allowsBucket(key, srcBucket) || !allowsBucket(key, dstBucket) {
+			return result, gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "access denied for copy bucket")
+		}
+	}
 	srcB, err := getBucketByName(srcBucket)
 	if err != nil {
 		return result, err
