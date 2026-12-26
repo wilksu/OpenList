@@ -423,6 +423,25 @@ func (d *Local) Remove(ctx context.Context, obj model.Obj) error {
 	return nil
 }
 
+// RemoveEmptyDir removes an empty directory non-recursively via os.Remove.
+// If any visible or hidden file remains inside the directory, os.Remove fails
+// without deleting any children.
+func (d *Local) RemoveEmptyDir(ctx context.Context, obj model.Obj) error {
+	if !obj.IsDir() {
+		return errs.NotFolder
+	}
+	dirPath := obj.GetPath()
+	if err := os.Remove(dirPath); err != nil {
+		return err
+	}
+	if d.directoryMap.Has(dirPath) {
+		d.directoryMap.DeleteDirNode(dirPath)
+		d.directoryMap.UpdateDirSize(filepath.Dir(dirPath))
+		d.directoryMap.UpdateDirParents(filepath.Dir(dirPath))
+	}
+	return nil
+}
+
 func (d *Local) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) error {
 	fullPath := filepath.Join(dstDir.GetPath(), stream.GetName())
 	out, err := os.Create(fullPath)

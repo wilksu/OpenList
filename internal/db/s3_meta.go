@@ -1,0 +1,147 @@
+package db
+
+import (
+	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/pkg/errors"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+const s3MetaBatchChunkSize = 500
+
+// GetS3ObjectMeta loads persisted S3 metadata for an exact virtual path.
+func GetS3ObjectMeta(path string) (*model.S3ObjectMeta, error) {
+	if db == nil {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var meta model.S3ObjectMeta
+	if err := db.Where("path_hash = ?", model.HashS3ObjectPath(path)).First(&meta).Error; err != nil {
+		return nil, err
+	}
+	if meta.Path != path {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return &meta, nil
+}
+
+// GetS3ObjectMetaByPaths batch-loads persisted S3 metadata keyed by full virtual path.
+func GetS3ObjectMetaByPaths(paths []string) (map[string]*model.S3ObjectMeta, error) {
+	result := make(map[string]*model.S3ObjectMeta, len(paths))
+	if db == nil || len(paths) == 0 {
+		return result, nil
+	}
+
+	wanted := make(map[string]struct{}, len(paths))
+	hashes := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if _, dup := wanted[p]; dup {
+			continue
+		}
+		wanted[p] = struct{}{}
+		hashes = append(hashes, model.HashS3ObjectPath(p))
+	}
+
+	for start := 0; start < len(hashes); start += s3MetaBatchChunkSize {
+		end := start + s3MetaBatchChunkSize
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		var rows []model.S3ObjectMeta
+		if err := db.Where("path_hash IN ?", hashes[start:end]).Find(&rows).Error; err != nil {
+			return nil, errors.Wrap(err, "failed to batch query s3 object metadata")
+		}
+		for i := range rows {
+			if _, ok := wanted[rows[i].Path]; ok {
+				row := rows[i]
+				result[row.Path] = &row
+			}
+		}
+	}
+	return result, nil
+}
+
+// UpsertS3ObjectMeta inserts or updates persisted S3 metadata for meta.Path.
+func UpsertS3ObjectMeta(meta *model.S3ObjectMeta) error {
+	if db == nil {
+		return nil
+	}
+	if meta.UpdatedAt.IsZero() {
+		meta.UpdatedAt = time.Now().UTC()
+	}
+	meta.PathHash = model.HashS3ObjectPath(meta.Path)
+	return errors.WithStack(db.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "path_hash"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"path",
+			"etag",
+			"md5",
+			"metadata_json",
+			"size",
+			"remote_hash",
+			"remote_mod_time",
+			"updated_at",
+		}),
+	}).Create(meta).Error)
+}
+
+// DeleteS3ObjectMeta removes persisted S3 metadata for an exact path.
+func DeleteS3ObjectMeta(path string) error {
+	if db == nil {
+		return nil
+	}
+	return errors.WithStack(db.Where("path_hash = ? AND path = ?", model.HashS3ObjectPath(path), path).Delete(&model.S3ObjectMeta{}).Error)
+}
+
+// ListAllS3ObjectMeta returns all persisted S3 object metadata ordered by Path ASC.
+func ListAllS3ObjectMeta() ([]model.S3ObjectMeta, error) {
+	if db == nil {
+		return nil, nil
+	}
+	var rows []model.S3ObjectMeta
+	if err := db.Order(quoteIdent("path") + " ASC").Find(&rows).Error; err != nil {
+		return nil, errors.Wrap(err, "failed to list s3 object metadata")
+	}
+	return rows, nil
+}
+
+// CountS3ObjectMeta returns the number of persisted S3 object metadata rows.
+func CountS3ObjectMeta() (int64, error) {
+	if db == nil {
+		return 0, nil
+	}
+	var count int64
+	if err := db.Model(&model.S3ObjectMeta{}).Count(&count).Error; err != nil {
+		return 0, errors.Wrap(err, "failed to count s3 object metadata")
+	}
+	return count, nil
+}
+
+// ReplaceAllS3ObjectMeta atomically replaces all S3 object metadata rows.
+func ReplaceAllS3ObjectMeta(records []model.S3ObjectMeta) error {
+	if db == nil {
+		return nil
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.S3ObjectMeta{}).Error; err != nil {
+			return errors.Wrap(err, "failed to clear s3 object metadata")
+		}
+		if len(records) == 0 {
+			return nil
+		}
+		batch := make([]model.S3ObjectMeta, len(records))
+		for i, r := range records {
+			r.ID = 0
+			r.PathHash = model.HashS3ObjectPath(r.Path)
+			if r.UpdatedAt.IsZero() {
+				r.UpdatedAt = time.Now().UTC()
+			}
+			batch[i] = r
+		}
+		if err := tx.CreateInBatches(batch, 200).Error; err != nil {
+			return errors.Wrap(err, "failed to insert restored s3 object metadata")
+		}
+		return nil
+	})
+}

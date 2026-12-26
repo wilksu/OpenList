@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"path"
 	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -50,76 +51,50 @@ func getBucketByName(name string) (Bucket, error) {
 	return Bucket{}, gofakes3.BucketNotFound(name)
 }
 
+func withNearestMeta(ctx context.Context, fp string) context.Context {
+	meta, _ := op.GetNearestMeta(fp)
+	return context.WithValue(ctx, conf.MetaKey, meta)
+}
+
+func ensureParentDir(ctx context.Context, dir string) error {
+	if _, err := fs.Get(ctx, dir, &fs.GetArgs{NoLog: true}); err != nil {
+		if errs.IsObjectNotFound(err) {
+			return fs.MakeDir(ctx, dir)
+		}
+		return err
+	}
+	return nil
+}
+
 func getDirEntries(ctx context.Context, path string) ([]model.Obj, error) {
-	meta, _ := op.GetNearestMeta(path)
-	fi, err := fs.Get(context.WithValue(ctx, conf.MetaKey, meta), path, &fs.GetArgs{})
+	metaCtx := withNearestMeta(ctx, path)
+	fi, err := fs.Get(metaCtx, path, &fs.GetArgs{})
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
-	if errs.IsNotFoundError(err) {
-		return nil, gofakes3.ErrNoSuchKey
-	} else if err != nil {
-		return nil, gofakes3.ErrNoSuchKey
+	if err != nil {
+		if errs.IsNotFoundError(err) || errs.IsObjectNotFound(err) {
+			return nil, gofakes3.ErrNoSuchKey
+		}
+		return nil, mapBackendError(err)
 	}
 
 	if !fi.IsDir() {
 		return nil, gofakes3.ErrNoSuchKey
 	}
 
-	dirEntries, err := fs.List(context.WithValue(ctx, conf.MetaKey, meta), path, &fs.ListArgs{})
+	dirEntries, err := fs.List(metaCtx, path, &fs.ListArgs{})
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
 	if err != nil {
-		return nil, err
+		return nil, mapBackendError(err)
 	}
 
 	return dirEntries, nil
 }
 
-// func getFileHashByte(node interface{}) []byte {
-// 	b, err := hex.DecodeString(getFileHash(node))
-// 	if err != nil {
-// 		return nil
-// 	}
-// 	return b
-// }
-
 func getFileHash(node interface{}) string {
-	// var o fs.Object
-
-	// switch b := node.(type) {
-	// case vfs.Node:
-	// 	fsObj, ok := b.DirEntry().(fs.Object)
-	// 	if !ok {
-	// 		fs.Debugf("serve s3", "File uploading - reading hash from VFS cache")
-	// 		in, err := b.Open(os.O_RDONLY)
-	// 		if err != nil {
-	// 			return ""
-	// 		}
-	// 		defer func() {
-	// 			_ = in.Close()
-	// 		}()
-	// 		h, err := hash.NewMultiHasherTypes(hash.NewHashSet(hash.MD5))
-	// 		if err != nil {
-	// 			return ""
-	// 		}
-	// 		_, err = io.Copy(h, in)
-	// 		if err != nil {
-	// 			return ""
-	// 		}
-	// 		return h.Sums()[hash.MD5]
-	// 	}
-	// 	o = fsObj
-	// case fs.Object:
-	// 	o = b
-	// }
-
-	// hash, err := o.Hash(context.Background(), hash.MD5)
-	// if err != nil {
-	// 	return ""
-	// }
-	// return hash
 	return ""
 }
 
@@ -131,38 +106,6 @@ func prefixParser(p *gofakes3.Prefix) (path, remaining string) {
 	return p.Prefix[:idx], p.Prefix[idx+1:]
 }
 
-// // FIXME this could be implemented by VFS.MkdirAll()
-// func mkdirRecursive(path string, VFS *vfs.VFS) error {
-// 	path = strings.Trim(path, "/")
-// 	dirs := strings.Split(path, "/")
-// 	dir := ""
-// 	for _, d := range dirs {
-// 		dir += "/" + d
-// 		if _, err := VFS.Stat(dir); err != nil {
-// 			err := VFS.Mkdir(dir, 0777)
-// 			if err != nil {
-// 				return err
-// 			}
-// 		}
-// 	}
-// 	return nil
-// }
-
-// func rmdirRecursive(p string, VFS *vfs.VFS) {
-// 	dir := path.Dir(p)
-// 	if !strings.ContainsAny(dir, "/\\") {
-// 		// might be bucket(root)
-// 		return
-// 	}
-// 	if _, err := VFS.Stat(dir); err == nil {
-// 		err := VFS.Remove(dir)
-// 		if err != nil {
-// 			return
-// 		}
-// 		rmdirRecursive(dir, VFS)
-// 	}
-// }
-
 func authlistResolver() map[string]string {
 	s3accesskeyid := setting.GetStr(conf.S3AccessKeyId)
 	s3secretaccesskey := setting.GetStr(conf.S3SecretAccessKey)
@@ -172,4 +115,47 @@ func authlistResolver() map[string]string {
 	authList := make(map[string]string)
 	authList[s3accesskeyid] = s3secretaccesskey
 	return authList
+}
+
+func resolveBucketObjectPath(bucketPath, objectName string) (string, error) {
+	if objectName == "" {
+		return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "invalid object key")
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(objectName, "\\", "/"), "/") {
+		if seg == "." || seg == ".." {
+			return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "path traversal is not allowed")
+		}
+	}
+	root := path.Clean("/" + strings.TrimPrefix(bucketPath, "/"))
+	fp := path.Join(root, objectName)
+	if root == "/" {
+		if fp == "/" || !strings.HasPrefix(fp, "/") {
+			return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "invalid object key")
+		}
+		return fp, nil
+	}
+	if !strings.HasPrefix(fp, root+"/") {
+		return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "path traversal is not allowed")
+	}
+	return fp, nil
+}
+
+func resolveBucketPrefixPath(bucketPath, prefixPath string) (string, error) {
+	for _, seg := range strings.Split(strings.ReplaceAll(prefixPath, "\\", "/"), "/") {
+		if seg == ".." {
+			return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "path traversal is not allowed")
+		}
+	}
+	root := path.Clean("/" + strings.TrimPrefix(bucketPath, "/"))
+	fp := path.Join(root, prefixPath)
+	if root == "/" {
+		if !strings.HasPrefix(fp, "/") {
+			return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "invalid prefix")
+		}
+		return fp, nil
+	}
+	if fp != root && !strings.HasPrefix(fp, root+"/") {
+		return "", gofakes3.ErrorMessage(gofakes3.ErrInvalidArgument, "path traversal is not allowed")
+	}
+	return fp, nil
 }

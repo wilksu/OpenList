@@ -4,6 +4,7 @@ package s3
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -38,15 +39,14 @@ var (
 // multipart uploads are streamed to local temp files part-by-part and
 // assembled into storage on completion, instead of being buffered in memory.
 type s3Backend struct {
-	meta    *sync.Map
 	listDir func(context.Context, string) ([]model.Obj, error)
 	uploads *sync.Map // map[gofakes3.UploadID]*multipartState
+	dirMu   sync.RWMutex
 }
 
 // newBackend creates a new SimpleBucketBackend.
 func newBackend() gofakes3.Backend {
 	b := &s3Backend{
-		meta:    new(sync.Map),
 		uploads: new(sync.Map),
 		listDir: getDirEntries,
 	}
@@ -63,10 +63,14 @@ func (b *s3Backend) ListBuckets(ctx context.Context) ([]gofakes3.BucketInfo, err
 	var response []gofakes3.BucketInfo
 	for _, b := range buckets {
 		node, _ := fs.Get(ctx, b.Path, &fs.GetArgs{})
+		var modTime time.Time
+		if node != nil {
+			modTime = node.ModTime()
+		}
 		response = append(response, gofakes3.BucketInfo{
 			// Name:         gofakes3.URLEncode(b.Name),
 			Name:         b.Name,
-			CreationDate: gofakes3.NewContentTime(node.ModTime()),
+			CreationDate: gofakes3.NewContentTime(modTime),
 		})
 	}
 	return response, nil
@@ -92,9 +96,14 @@ func (b *s3Backend) ListBucket(ctx context.Context, bucketName string, prefix *g
 		prefix.HasDelimiter = false
 	}
 
-	path, remaining := prefixParser(prefix)
+	p, remaining := prefixParser(prefix)
+	if p != "" {
+		if _, err := resolveBucketPrefixPath(bucketPath, p); err != nil {
+			return nil, err
+		}
+	}
 
-	response, err := b.listPage(ctx, bucketPath, path, remaining, prefix.HasDelimiter, page)
+	response, err := b.listPage(ctx, bucketPath, p, remaining, prefix.HasDelimiter, page)
 	if err == gofakes3.ErrNoSuchKey {
 		// AWS just returns an empty list
 		response = gofakes3.NewObjectList()
@@ -106,8 +115,6 @@ func (b *s3Backend) ListBucket(ctx context.Context, bucketName string, prefix *g
 }
 
 // HeadObject returns the fileinfo for the given object name.
-//
-// Note that the metadata is not supported yet.
 func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName string) (*gofakes3.Object, error) {
 	bucket, err := getBucketByName(bucketName)
 	if err != nil {
@@ -115,9 +122,11 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 	}
 	bucketPath := bucket.Path
 
-	fp := path.Join(bucketPath, objectName)
-	fmeta, _ := op.GetNearestMeta(fp)
-	node, err := fs.Get(context.WithValue(ctx, conf.MetaKey, fmeta), fp, &fs.GetArgs{})
+	fp, err := resolveBucketObjectPath(bucketPath, objectName)
+	if err != nil {
+		return nil, err
+	}
+	node, err := fs.Get(withNearestMeta(ctx, fp), fp, &fs.GetArgs{})
 	if err != nil {
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
@@ -127,23 +136,19 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 	}
 
 	size := node.GetSize()
-	// hash := getFileHashByte(fobj)
+	etag, storedMeta := resolveObjectMeta(fp, node, nil, false)
 
 	meta := map[string]string{
 		"Last-Modified": node.ModTime().Format(timeFormat),
 		"Content-Type":  utils.GetMimeType(fp),
 	}
-
-	if val, ok := b.meta.Load(fp); ok {
-		metaMap := val.(map[string]string)
-		for k, v := range metaMap {
-			meta[k] = v
-		}
+	for k, v := range storedMeta {
+		meta[k] = v
 	}
 
 	return &gofakes3.Object{
-		Name: objectName,
-		// Hash:     hash,
+		Name:     objectName,
+		ETag:     etag,
 		Metadata: meta,
 		Size:     size,
 		Contents: noOpReadCloser{},
@@ -160,9 +165,12 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 	}
 	bucketPath := bucket.Path
 
-	fp := path.Join(bucketPath, objectName)
-	fmeta, _ := op.GetNearestMeta(fp)
-	node, err := fs.Get(context.WithValue(ctx, conf.MetaKey, fmeta), fp, &fs.GetArgs{})
+	fp, err := resolveBucketObjectPath(bucketPath, objectName)
+	if err != nil {
+		return nil, err
+	}
+	metaCtx := withNearestMeta(ctx, fp)
+	node, err := fs.Get(metaCtx, fp, &fs.GetArgs{})
 	if err != nil {
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
@@ -171,7 +179,7 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
 
-	link, file, err := fs.Link(ctx, fp, model.LinkArgs{})
+	link, file, err := fs.Link(metaCtx, fp, model.LinkArgs{})
 	if err != nil {
 		return nil, err
 	}
@@ -205,24 +213,21 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 		return nil, err
 	}
 
+	etag, storedMeta := resolveObjectMeta(fp, node, nil, false)
 	meta := map[string]string{
 		"Last-Modified":       node.ModTime().Format(timeFormat),
 		"Content-Disposition": utils.GenerateContentDisposition(file.GetName()),
 		"Content-Type":        utils.GetMimeType(fp),
 	}
-
-	if val, ok := b.meta.Load(fp); ok {
-		metaMap := val.(map[string]string)
-		for k, v := range metaMap {
-			meta[k] = v
-		}
+	for k, v := range storedMeta {
+		meta[k] = v
 	}
 	closers := utils.NewClosers(rd, link)
 
 	return &gofakes3.Object{
 		// Name: gofakes3.URLEncode(objectName),
-		Name: objectName,
-		// Hash:     "",
+		Name:     objectName,
+		ETag:     etag,
 		Metadata: meta,
 		Size:     size,
 		Range:    rnge,
@@ -242,7 +247,26 @@ func (b *s3Backend) PutObject(
 	meta map[string]string,
 	input io.Reader, size int64,
 ) (result gofakes3.PutObjectResult, err error) {
-	return result, b.putStream(ctx, bucketName, objectName, meta, input, size)
+	md5Hasher := md5.New()
+	var body io.Reader = input
+	if input != nil {
+		body = io.TeeReader(input, md5Hasher)
+	}
+	fp, isDir, err := b.putStream(ctx, bucketName, objectName, meta, body, size)
+	if err != nil {
+		return result, err
+	}
+	if !isDir {
+		if body != nil {
+			if _, err := utils.CopyWithBuffer(io.Discard, body); err != nil {
+				return result, err
+			}
+		}
+		md5Hex := hex.EncodeToString(md5Hasher.Sum(nil))
+		etag := fmt.Sprintf("%q", md5Hex)
+		_ = b.persistObjectMeta(ctx, fp, etag, md5Hex, meta, size)
+	}
+	return result, nil
 }
 
 // putStream stores the given object into the underlying storage. It is shared
@@ -252,17 +276,20 @@ func (b *s3Backend) putStream(
 	ctx context.Context, bucketName, objectName string,
 	meta map[string]string,
 	input io.Reader, size int64,
-) error {
+) (string, bool, error) {
 	bucket, err := getBucketByName(bucketName)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	bucketPath := bucket.Path
 
 	isDir := strings.HasSuffix(objectName, "/")
 	log.Debugf("isDir: %v", isDir)
 
-	fp := path.Join(bucketPath, objectName)
+	fp, err := resolveBucketObjectPath(bucketPath, objectName)
+	if err != nil {
+		return "", false, err
+	}
 	log.Debugf("fp: %s, bucketPath: %s, objectName: %s", fp, bucketPath, objectName)
 
 	var reqPath string
@@ -272,8 +299,12 @@ func (b *s3Backend) putStream(
 		reqPath = path.Dir(fp)
 	}
 	log.Debugf("reqPath: %s", reqPath)
-	fmeta, _ := op.GetNearestMeta(fp)
-	ctx = context.WithValue(ctx, conf.MetaKey, fmeta)
+	ctx = withNearestMeta(ctx, fp)
+
+	// Hold dirMu.RLock across directory creation and upload so concurrent
+	// uploads still run in parallel while never racing with cleanEmptyParentDirs.
+	b.dirMu.RLock()
+	defer b.dirMu.RUnlock()
 
 	_, err = fs.Get(ctx, reqPath, &fs.GetArgs{})
 	if err != nil {
@@ -281,15 +312,15 @@ func (b *s3Backend) putStream(
 			log.Debugf("reqPath: %s not found and objectName contains /, need to makeDir", reqPath)
 			err = fs.MakeDir(ctx, reqPath)
 			if err != nil {
-				return errors.WithMessagef(err, "failed to makeDir, reqPath: %s", reqPath)
+				return "", false, errors.WithMessagef(err, "failed to makeDir, reqPath: %s", reqPath)
 			}
 		} else {
-			return gofakes3.KeyNotFound(objectName)
+			return "", false, gofakes3.KeyNotFound(objectName)
 		}
 	}
 
 	if isDir {
-		return nil
+		return fp, true, nil
 	}
 
 	var ti time.Time
@@ -315,25 +346,23 @@ func (b *s3Backend) putStream(
 	}
 	// Check if system file should be ignored
 	if setting.GetBool(conf.IgnoreSystemFiles) && utils.IsSystemFile(obj.Name) {
-		return errs.IgnoredSystemFile
+		return "", false, errs.IgnoredSystemFile
 	}
-	stream := &stream.FileStream{
+	fsStream := &stream.FileStream{
 		Obj:      &obj,
 		Reader:   input,
 		Mimetype: meta["Content-Type"],
 	}
-	if stream.Mimetype == "" {
-		stream.Mimetype = "application/octet-stream"
+	if fsStream.Mimetype == "" {
+		fsStream.Mimetype = "application/octet-stream"
 	}
 
-	err = fs.PutDirectly(ctx, reqPath, stream)
+	err = fs.PutDirectly(ctx, reqPath, fsStream)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 
-	b.meta.Store(fp, meta)
-
-	return nil
+	return fp, false, nil
 }
 
 // DeleteMulti deletes multiple objects in a single request.
@@ -369,16 +398,52 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 	}
 	bucketPath := bucket.Path
 
-	fp := path.Join(bucketPath, objectName)
-	fmeta, _ := op.GetNearestMeta(fp)
-	// S3 does not report an error when attemping to delete a key that does not exist, so
+	fp, err := resolveBucketObjectPath(bucketPath, objectName)
+	if err != nil {
+		return err
+	}
+	metaCtx := withNearestMeta(ctx, fp)
+	// S3 does not report an error when attempting to delete a key that does not exist, so
 	// we need to skip IsNotExist errors.
-	if _, err := fs.Get(context.WithValue(ctx, conf.MetaKey, fmeta), fp, &fs.GetArgs{}); err != nil && !errs.IsObjectNotFound(err) {
+	if _, err := fs.Get(metaCtx, fp, &fs.GetArgs{}); err != nil {
+		if errs.IsObjectNotFound(err) {
+			b.deleteObjectMeta(fp)
+			return nil
+		}
 		return err
 	}
 
-	fs.Remove(ctx, fp)
+	if err := fs.Remove(metaCtx, fp); err != nil && !errs.IsObjectNotFound(err) {
+		return err
+	}
+	b.deleteObjectMeta(fp)
+	if conf.Conf != nil && conf.Conf.S3.CleanEmptyDirs {
+		b.cleanEmptyParentDirs(metaCtx, bucketPath, fp)
+	}
 	return nil
+}
+
+// cleanEmptyParentDirs removes parent directories left genuinely empty after
+// deleting an object, stopping strictly before the bucket root path and never
+// removing any storage mountpoint. Only drivers implementing
+// driver.RemoveEmptyDir (atomic non-recursive rmdir) are cleaned so hidden
+// files (such as dotfiles filtered by fs.List) are never recursively deleted.
+func (b *s3Backend) cleanEmptyParentDirs(ctx context.Context, bucketPath, deletedPath string) {
+	b.dirMu.Lock()
+	defer b.dirMu.Unlock()
+
+	root := path.Clean("/" + strings.TrimPrefix(bucketPath, "/"))
+	dir := path.Dir(path.Clean(deletedPath))
+	for dir != root && dir != "/" && dir != "." && (root == "/" || strings.HasPrefix(dir, root+"/")) {
+		storage, actualPath, err := op.GetStorageAndActualPath(dir)
+		if err != nil || actualPath == "" || actualPath == "/" {
+			return
+		}
+		if err := op.RemoveEmptyDir(ctx, storage, actualPath); err != nil {
+			return
+		}
+		dir = path.Dir(dir)
+	}
 }
 
 // CreateBucket creates a new bucket.
