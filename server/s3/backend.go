@@ -16,6 +16,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -470,47 +471,144 @@ func (b *s3Backend) BucketExists(ctx context.Context, name string) (exists bool,
 	return false, nil
 }
 
-// CopyObject copy specified object from srcKey to dstKey.
-func (b *s3Backend) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string, meta map[string]string) (result gofakes3.CopyObjectResult, err error) {
-	if srcBucket == dstBucket && srcKey == dstKey {
-		//TODO: update meta
-		return result, nil
+func storageSupportsNativeCopy(s driver.Driver) bool {
+	if s == nil {
+		return false
 	}
+	if _, ok := s.(driver.Copy); ok {
+		return true
+	}
+	if _, ok := s.(driver.CopyResult); ok {
+		return true
+	}
+	return false
+}
 
+// CopyObject copies an object from srcBucket/srcKey to dstBucket/dstKey.
+// Self-copies update persisted metadata in place (used by sync clients such as
+// rclone to update X-Amz-Meta-Mtime), non-overwriting same-storage copies prefer
+// server-side native fs.CopyTo, and overwrites or cross-storage copies stream
+// via GetObject + PutObject so an existing destination is never deleted before
+// the new copy succeeds.
+func (b *s3Backend) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string, meta map[string]string) (result gofakes3.CopyObjectResult, err error) {
 	srcB, err := getBucketByName(srcBucket)
 	if err != nil {
 		return result, err
 	}
-	srcBucketPath := srcB.Path
+	dstB, err := getBucketByName(dstBucket)
+	if err != nil {
+		return result, err
+	}
 
-	srcFp := path.Join(srcBucketPath, srcKey)
-	fmeta, _ := op.GetNearestMeta(srcFp)
-	srcNode, err := fs.Get(context.WithValue(ctx, conf.MetaKey, fmeta), srcFp, &fs.GetArgs{})
+	srcFp, err := resolveBucketObjectPath(srcB.Path, srcKey)
+	if err != nil {
+		return result, err
+	}
+	dstFp, err := resolveBucketObjectPath(dstB.Path, dstKey)
+	if err != nil {
+		return result, err
+	}
 
+	srcCtx := withNearestMeta(ctx, srcFp)
+	srcNode, err := fs.Get(srcCtx, srcFp, &fs.GetArgs{})
+	if err != nil || srcNode.IsDir() {
+		return result, gofakes3.KeyNotFound(srcKey)
+	}
+
+	srcETag, srcMD5, srcStoredMeta := resolveObjectMetaFull(srcFp, srcNode, nil, false)
+
+	directive := strings.ToUpper(strings.TrimSpace(getMetaValueCaseInsensitive(meta, "X-Amz-Metadata-Directive")))
+	dstMeta := make(map[string]string)
+	if directive == "REPLACE" {
+		for k, v := range filterStoredMetadata(meta) {
+			dstMeta[k] = v
+		}
+	} else {
+		for k, v := range srcStoredMeta {
+			dstMeta[k] = v
+		}
+	}
+	if getMetaValueCaseInsensitive(dstMeta, "Content-Type") == "" {
+		dstMeta["Content-Type"] = utils.GetMimeType(dstFp)
+	}
+
+	// Self-copy updates metadata in place without re-uploading object data.
+	if srcFp == dstFp {
+		if err := b.persistObjectMeta(srcCtx, dstFp, srcETag, srcMD5, dstMeta, srcNode.GetSize()); err != nil {
+			return result, err
+		}
+		return gofakes3.CopyObjectResult{
+			ETag:         srcETag,
+			LastModified: gofakes3.NewContentTime(srcNode.ModTime()),
+		}, nil
+	}
+
+	dstCtx := withNearestMeta(ctx, dstFp)
+
+	// Prefer native same-storage server-side copy when both paths reside on the
+	// same underlying storage, the driver natively supports copy, and dstFp does
+	// not already exist (avoids destructive delete-before-copy on overwrite).
+	srcStorage, srcStorageErr := fs.GetStorage(srcFp, &fs.GetStoragesArgs{})
+	dstStorage, dstStorageErr := fs.GetStorage(dstFp, &fs.GetStoragesArgs{})
+	if srcStorageErr == nil && dstStorageErr == nil &&
+		srcStorage.GetStorage() == dstStorage.GetStorage() &&
+		storageSupportsNativeCopy(srcStorage) {
+		_, dstExistsErr := fs.Get(dstCtx, dstFp, &fs.GetArgs{NoLog: true})
+		if errs.IsObjectNotFound(dstExistsErr) {
+			b.dirMu.RLock()
+			dstDir := path.Dir(dstFp)
+			mkErr := ensureParentDir(dstCtx, dstDir)
+			var copyErr error
+			if mkErr == nil {
+				_, copyErr = fs.CopyTo(context.WithValue(dstCtx, conf.NoTaskKey, struct{}{}), srcFp, dstDir, path.Base(dstFp))
+			}
+			b.dirMu.RUnlock()
+			if mkErr != nil {
+				return result, errors.WithMessagef(mkErr, "failed to makeDir, reqPath: %s", dstDir)
+			}
+			if copyErr == nil {
+				b.persistObjectMeta(dstCtx, dstFp, srcETag, srcMD5, dstMeta, srcNode.GetSize())
+				modTime := srcNode.ModTime()
+				if dstNode, getErr := fs.Get(dstCtx, dstFp, &fs.GetArgs{}); getErr == nil && dstNode != nil {
+					modTime = dstNode.ModTime()
+				}
+				return gofakes3.CopyObjectResult{
+					ETag:         srcETag,
+					LastModified: gofakes3.NewContentTime(modTime),
+				}, nil
+			}
+			if !errs.IsNotImplementError(copyErr) && !errs.IsNotSupportError(copyErr) {
+				return result, copyErr
+			}
+		}
+	}
+
+	// Cross-storage, overwrite, or fallback streaming copy.
 	c, err := b.GetObject(ctx, srcBucket, srcKey, nil)
 	if err != nil {
-		return
+		return result, err
 	}
 	defer func() {
 		_ = c.Contents.Close()
 	}()
 
-	for k, v := range c.Metadata {
-		if _, found := meta[k]; !found && k != "X-Amz-Acl" {
-			meta[k] = v
-		}
-	}
-	if _, ok := meta["mtime"]; !ok {
-		meta["mtime"] = swift.TimeToFloatString(srcNode.ModTime())
+	if getMetaValueCaseInsensitive(dstMeta, "mtime") == "" && getMetaValueCaseInsensitive(dstMeta, "X-Amz-Meta-Mtime") == "" {
+		dstMeta["mtime"] = swift.TimeToFloatString(srcNode.ModTime())
 	}
 
-	_, err = b.PutObject(ctx, dstBucket, dstKey, meta, c.Contents, c.Size)
+	_, err = b.PutObject(ctx, dstBucket, dstKey, dstMeta, c.Contents, c.Size)
 	if err != nil {
-		return
+		return result, err
 	}
 
+	modTime := srcNode.ModTime()
+	dstETag := srcETag
+	if dstNode, getErr := fs.Get(dstCtx, dstFp, &fs.GetArgs{}); getErr == nil && dstNode != nil {
+		modTime = dstNode.ModTime()
+		dstETag, _ = resolveObjectMeta(dstFp, dstNode, nil, false)
+	}
 	return gofakes3.CopyObjectResult{
-		ETag:         `"` + hex.EncodeToString(c.Hash) + `"`,
-		LastModified: gofakes3.NewContentTime(srcNode.ModTime()),
+		ETag:         dstETag,
+		LastModified: gofakes3.NewContentTime(modTime),
 	}, nil
 }

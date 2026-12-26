@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,6 +194,95 @@ func TestS3DeleteCleansMetaAndEmptyParentDirs(t *testing.T) {
 	bucket, _ := getBucketByName("mp")
 	if _, err := db.GetS3ObjectMeta(bucket.Path + "/a/b/c.txt"); err == nil {
 		t.Fatal("expected deleted object metadata to be removed from DB")
+	}
+}
+
+func TestS3CopyObjectSelfSameStorageAndCrossStorage(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupMultipartBackend(t)
+
+	body := "copy object payload"
+	wantETag := md5Quoted(body)
+	if _, err := b.PutObject(ctx, "mp", "orig.txt", map[string]string{
+		"Content-Type":     "text/plain",
+		"X-Amz-Meta-Mtime": "100",
+		"X-Amz-Meta-Keep":  "yes",
+	}, strings.NewReader(body), int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Self-copy with REPLACE updates metadata in place and preserves ETag.
+	selfRes, err := b.CopyObject(ctx, "mp", "orig.txt", "mp", "orig.txt", map[string]string{
+		"X-Amz-Metadata-Directive": "REPLACE",
+		"Content-Type":             "text/markdown",
+		"X-Amz-Meta-Mtime":         "200",
+	})
+	if err != nil {
+		t.Fatalf("self CopyObject: %+v", err)
+	}
+	if selfRes.ETag != wantETag {
+		t.Fatalf("self CopyObject ETag = %q, want %q", selfRes.ETag, wantETag)
+	}
+	head, err := b.HeadObject(ctx, "mp", "orig.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.Metadata["X-Amz-Meta-Mtime"] != "200" || head.Metadata["X-Amz-Meta-Keep"] != "" || head.Metadata["Content-Type"] != "text/markdown" {
+		t.Fatalf("after REPLACE self-copy metadata = %#v", head.Metadata)
+	}
+
+	// 2. Same-storage copy to a new nested key preserves content, ETag, and metadata.
+	sameRes, err := b.CopyObject(ctx, "mp", "orig.txt", "mp", "nested/copied.txt", map[string]string{})
+	if err != nil {
+		t.Fatalf("same-storage CopyObject: %+v", err)
+	}
+	if sameRes.ETag != wantETag {
+		t.Fatalf("same-storage CopyObject ETag = %q, want %q", sameRes.ETag, wantETag)
+	}
+	copiedHead, err := b.HeadObject(ctx, "mp", "nested/copied.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if copiedHead.ETag != wantETag || copiedHead.Metadata["X-Amz-Meta-Mtime"] != "200" {
+		t.Fatalf("copied HeadObject ETag=%q meta=%#v", copiedHead.ETag, copiedHead.Metadata)
+	}
+
+	// 3. Cross-storage copy between two distinct buckets/mounts.
+	otherRoot := t.TempDir()
+	otherMount := "/" + sanitizeTestName(t.Name()) + "_dst"
+	addition, _ := json.Marshal(struct {
+		RootFolderPath string `json:"root_folder_path"`
+	}{RootFolderPath: otherRoot})
+	if _, err := op.CreateStorage(ctx, model.Storage{
+		Driver:    "Local",
+		MountPath: otherMount,
+		Addition:  string(addition),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srcBucket, _ := getBucketByName("mp")
+	if err := op.SaveSettingItem(&model.SettingItem{
+		Key:   conf.S3Buckets,
+		Value: `[{"name":"mp","path":"` + srcBucket.Path + `"},{"name":"dst","path":"` + otherMount + `"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	crossRes, err := b.CopyObject(ctx, "mp", "orig.txt", "dst", "cross/file.txt", map[string]string{})
+	if err != nil {
+		t.Fatalf("cross-storage CopyObject: %+v", err)
+	}
+	if crossRes.ETag != wantETag {
+		t.Fatalf("cross-storage CopyObject ETag = %q, want %q", crossRes.ETag, wantETag)
+	}
+	crossObj, err := b.GetObject(ctx, "dst", "cross/file.txt", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crossObj.Contents.Close()
+	gotBytes, _ := io.ReadAll(crossObj.Contents)
+	if string(gotBytes) != body {
+		t.Fatalf("cross-storage content = %q, want %q", gotBytes, body)
 	}
 }
 
@@ -476,5 +566,29 @@ func TestS3ListBucketPropagatesStorageError(t *testing.T) {
 	b := newBackend().(*s3Backend)
 	if res, err := b.ListBucket(ctx, "failb", nil, gofakes3.ListBucketPage{MaxKeys: 10}); err == nil {
 		t.Fatalf("expected ListBucket to propagate storage error, got nil err and list=%+v", res)
+	}
+}
+
+func TestS3SelfCopyPropagatesMetaPersistError(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupMultipartBackend(t)
+
+	if _, err := b.PutObject(ctx, "mp", "self.txt", map[string]string{
+		"X-Amz-Meta-Tag": "v1",
+	}, strings.NewReader("data"), 4); err != nil {
+		t.Fatalf("PutObject: %+v", err)
+	}
+
+	prevUpsert := upsertS3ObjectMetaFn
+	upsertS3ObjectMetaFn = func(*model.S3ObjectMeta) error {
+		return os.ErrPermission
+	}
+	t.Cleanup(func() { upsertS3ObjectMetaFn = prevUpsert })
+
+	if _, err := b.CopyObject(ctx, "mp", "self.txt", "mp", "self.txt", map[string]string{
+		"X-Amz-Metadata-Directive": "REPLACE",
+		"X-Amz-Meta-Tag":           "v2",
+	}); err == nil {
+		t.Fatal("expected self CopyObject(REPLACE) to fail when metadata DB write fails")
 	}
 }
