@@ -77,6 +77,13 @@ type Remove interface {
 	Remove(ctx context.Context, obj model.Obj) error
 }
 
+// RemoveEmptyDir removes a directory only when it is genuinely empty (including
+// hidden files) without recursing into children. Drivers that only support
+// recursive Remove should not implement this interface.
+type RemoveEmptyDir interface {
+	RemoveEmptyDir(ctx context.Context, obj model.Obj) error
+}
+
 type Put interface {
 	// Put a file (provided as a FileStreamer) into the driver
 	// Besides the most basic upload functionality, the following features also need to be implemented:

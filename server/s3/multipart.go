@@ -53,8 +53,10 @@ type multipartState struct {
 	created      time.Time
 	lastActivity time.Time // updated under mu on create and each part upload
 
-	mu    sync.Mutex
-	parts map[int]*multipartPart
+	mu              sync.Mutex
+	parts           map[int]*multipartPart
+	activeCompletes int
+	pendingCleanup  bool
 }
 
 // CreateMultipartUpload begins a new multipart upload. Parts are streamed to
@@ -62,7 +64,11 @@ type multipartState struct {
 //
 // It implements gofakes3.MultipartBackend.
 func (b *s3Backend) CreateMultipartUpload(ctx context.Context, bucket, object string, meta map[string]string) (gofakes3.UploadID, error) {
-	if _, err := getBucketByName(bucket); err != nil {
+	bkt, err := getBucketByName(bucket)
+	if err != nil {
+		return "", err
+	}
+	if _, err := resolveBucketObjectPath(bkt.Path, object); err != nil {
 		return "", err
 	}
 
@@ -92,6 +98,21 @@ func (b *s3Backend) CreateMultipartUpload(ctx context.Context, bucket, object st
 	return uploadID, nil
 }
 
+// loadMultipartUpload retrieves an in-progress upload and verifies that it
+// belongs to the requested bucket and object key, preventing cross-bucket
+// uploadID tampering under multi-key access control.
+func (b *s3Backend) loadMultipartUpload(uploadID gofakes3.UploadID, bucket, object string) (*multipartState, error) {
+	val, ok := b.uploads.Load(uploadID)
+	if !ok {
+		return nil, gofakes3.ErrNoSuchUpload
+	}
+	state := val.(*multipartState)
+	if state.bucket != bucket || state.object != object {
+		return nil, gofakes3.ErrNoSuchUpload
+	}
+	return state, nil
+}
+
 // UploadPart writes a single part to disk and returns its (quoted) MD5 etag.
 //
 // It implements gofakes3.MultipartBackend. The body must contain exactly
@@ -102,17 +123,16 @@ func (b *s3Backend) UploadPart(ctx context.Context, bucket, object string, uploa
 		return "", gofakes3.ErrInvalidPart
 	}
 
-	val, ok := b.uploads.Load(uploadID)
-	if !ok {
-		return "", gofakes3.ErrNoSuchUpload
+	state, err := b.loadMultipartUpload(uploadID, bucket, object)
+	if err != nil {
+		return "", err
 	}
-	state := val.(*multipartState)
 
-	partPath := filepath.Join(state.dir, fmt.Sprintf("part-%05d", partNumber))
-	f, err := os.Create(partPath)
+	f, err := os.CreateTemp(state.dir, fmt.Sprintf("part-%05d-*", partNumber))
 	if err != nil {
 		return "", fmt.Errorf("create part file: %w", err)
 	}
+	partPath := f.Name()
 	// Remove a half-written file on any failure path.
 	partFailed := true
 	defer func() {
@@ -142,9 +162,14 @@ func (b *s3Backend) UploadPart(ctx context.Context, bucket, object string, uploa
 	etag := fmt.Sprintf("%q", md5hex)
 
 	now := time.Now()
+	var oldPathToRemove string
 	state.mu.Lock()
-	if old := state.parts[partNumber]; old != nil && old.path != partPath {
-		_ = os.Remove(old.path)
+	if state.pendingCleanup {
+		state.mu.Unlock()
+		return "", gofakes3.ErrNoSuchUpload
+	}
+	if old := state.parts[partNumber]; old != nil && old.path != partPath && state.activeCompletes == 0 {
+		oldPathToRemove = old.path
 	}
 	state.parts[partNumber] = &multipartPart{
 		path:    partPath,
@@ -155,22 +180,27 @@ func (b *s3Backend) UploadPart(ctx context.Context, bucket, object string, uploa
 	state.lastActivity = now
 	state.mu.Unlock()
 
+	if oldPathToRemove != "" {
+		_ = os.Remove(oldPathToRemove)
+	}
+
 	partFailed = false
 	log.Debugf("s3 multipart: stored part %d for %s (%d bytes)", partNumber, uploadID, n)
 	return etag, nil
 }
 
 // CompleteMultipartUpload assembles the uploaded parts in ascending part-number
-// order and streams the result into storage via the shared putStream path.
+// order and exposes them via multiPartFile (a seekable model.File) so drivers
+// that pre-hash uploads (such as Thunder's GCID) do not copy the assembled
+// object to a second temp file.
 //
 // It implements gofakes3.MultipartBackend. Part ordering and etags are
 // validated against the parts actually received.
 func (b *s3Backend) CompleteMultipartUpload(ctx context.Context, bucket, object string, uploadID gofakes3.UploadID, input *gofakes3.CompleteMultipartUploadRequest) (gofakes3.VersionID, string, error) {
-	val, ok := b.uploads.Load(uploadID)
-	if !ok {
-		return "", "", gofakes3.ErrNoSuchUpload
+	state, err := b.loadMultipartUpload(uploadID, bucket, object)
+	if err != nil {
+		return "", "", err
 	}
-	state := val.(*multipartState)
 
 	if input == nil || len(input.Parts) == 0 {
 		return "", "", gofakes3.ErrorMessagef(gofakes3.ErrMalformedXML, "complete multipart upload has no parts")
@@ -186,8 +216,13 @@ func (b *s3Backend) CompleteMultipartUpload(ctx context.Context, bucket, object 
 	// Validate every requested part exists with a matching etag, and collect
 	// them in the order requested by the client (which is sorted ascending).
 	state.mu.Lock()
-	ordered := make([]*multipartPart, 0, len(input.Parts))
+	if state.pendingCleanup {
+		state.mu.Unlock()
+		return "", "", gofakes3.ErrNoSuchUpload
+	}
+	partRefs := make([]multipartPartRef, 0, len(input.Parts))
 	var concat []byte
+	var total int64
 	for _, p := range input.Parts {
 		stored := state.parts[p.PartNumber]
 		if stored == nil {
@@ -198,54 +233,44 @@ func (b *s3Backend) CompleteMultipartUpload(ctx context.Context, bucket, object 
 			state.mu.Unlock()
 			return "", "", gofakes3.ErrorMessagef(gofakes3.ErrInvalidPart, "unexpected part etag for number %d in complete request", p.PartNumber)
 		}
-		ordered = append(ordered, stored)
+		partRefs = append(partRefs, multipartPartRef{path: stored.path, size: stored.size})
+		total += stored.size
 		// S3 multipart etag = hex(md5(concat(part_md5_digests)))-N
 		concat = append(concat, stored.md5Bytes()...)
 	}
-	// Hold the lock until the part files are opened so an abort racing with
-	// complete cannot delete them out from under us.
-	readers := make([]io.Reader, 0, len(ordered))
-	closers := make([]io.Closer, 0, len(ordered))
-	var total int64
-	for _, part := range ordered {
-		f, err := os.Open(part.path)
-		if err != nil {
-			for _, c := range closers {
-				_ = c.Close()
-			}
-			state.mu.Unlock()
-			return "", "", fmt.Errorf("open part %s: %w", part.path, err)
-		}
-		readers = append(readers, f)
-		closers = append(closers, f)
-		total += part.size
-	}
+	state.activeCompletes++
 	state.mu.Unlock()
 
-	combined := utils.NewReadCloser(io.MultiReader(readers...), func() error {
-		var firstErr error
-		for _, c := range closers {
-			if err := c.Close(); err != nil && firstErr == nil {
-				firstErr = err
+	combined := newMultiPartFile(partRefs)
+	defer func() {
+		_ = combined.Close()
+		state.mu.Lock()
+		state.activeCompletes--
+		shouldClean := state.pendingCleanup && state.activeCompletes == 0
+		dir := state.dir
+		state.mu.Unlock()
+		if shouldClean && dir != "" {
+			if err := os.RemoveAll(dir); err != nil {
+				log.Warnf("s3 multipart: failed to clean up %s: %v", dir, err)
 			}
 		}
-		return firstErr
-	})
+	}()
 
-	defer combined.Close()
-
-	err := b.putStream(ctx, bucket, object, state.meta, combined, total)
+	fp, isDir, err := b.putStream(ctx, bucket, object, state.meta, combined, total)
 	if err != nil {
 		// Leave the upload in place so the client may retry completion, per
 		// the gofakes3 MultipartBackend contract.
 		return "", "", err
 	}
 
-	// Success: drop bookkeeping and clean up part files.
+	// Success: drop bookkeeping and schedule cleanup of part files once closed.
 	b.removeUpload(uploadID)
 
 	sum := md5.Sum(concat)
-	etag := fmt.Sprintf("%q", fmt.Sprintf("%s-%d", hex.EncodeToString(sum[:]), len(ordered)))
+	etag := fmt.Sprintf("%q", fmt.Sprintf("%s-%d", hex.EncodeToString(sum[:]), len(partRefs)))
+	if !isDir {
+		b.persistObjectMeta(ctx, fp, etag, "", state.meta, total)
+	}
 	log.Debugf("s3 multipart: completed upload %s -> %s/%s (%d bytes)", uploadID, bucket, object, total)
 	return "", etag, nil
 }
@@ -255,21 +280,32 @@ func (b *s3Backend) CompleteMultipartUpload(ctx context.Context, bucket, object 
 // It implements gofakes3.MultipartBackend and is idempotent: aborting an
 // unknown upload succeeds so retries do not fail.
 func (b *s3Backend) AbortMultipartUpload(ctx context.Context, bucket, object string, uploadID gofakes3.UploadID) error {
+	if _, err := b.loadMultipartUpload(uploadID, bucket, object); err != nil {
+		return nil
+	}
 	b.removeUpload(uploadID)
 	return nil
 }
 
 // removeUpload deletes the upload's temp directory and drops its bookkeeping.
-// Missing uploads are ignored to keep abort/complete idempotent.
+// Missing uploads are ignored to keep abort/complete idempotent. If a
+// CompleteMultipartUpload is currently reading from the part files, directory
+// removal is deferred until completion closes its reader.
 func (b *s3Backend) removeUpload(uploadID gofakes3.UploadID) {
 	val, ok := b.uploads.LoadAndDelete(uploadID)
 	if !ok {
 		return
 	}
 	state := val.(*multipartState)
-	if state.dir != "" {
-		if err := os.RemoveAll(state.dir); err != nil {
-			log.Warnf("s3 multipart: failed to clean up %s: %v", state.dir, err)
+	state.mu.Lock()
+	state.pendingCleanup = true
+	canCleanNow := state.activeCompletes == 0
+	dir := state.dir
+	state.mu.Unlock()
+
+	if canCleanNow && dir != "" {
+		if err := os.RemoveAll(dir); err != nil {
+			log.Warnf("s3 multipart: failed to clean up %s: %v", dir, err)
 		}
 	}
 }
@@ -319,14 +355,19 @@ func reapInterval(ttl time.Duration) time.Duration {
 // inactive for longer than the TTL. The goroutine runs for the lifetime of the
 // process; NewServer is called once at startup, so there is one reaper per
 // backend instance.
-func (b *s3Backend) startReaper() {
+func (b *s3Backend) startReaper(ctx context.Context) {
 	b.cleanupStaleDirs(time.Now(), multipartTTL())
 	interval := reapInterval(multipartTTL())
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		for now := range ticker.C {
-			b.reapExpired(now, multipartTTL())
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				b.reapExpired(now, multipartTTL())
+			}
 		}
 	}()
 }
@@ -338,7 +379,7 @@ func (b *s3Backend) reapExpired(now time.Time, ttl time.Duration) {
 	b.uploads.Range(func(key, val any) bool {
 		state := val.(*multipartState)
 		state.mu.Lock()
-		expired := now.Sub(state.lastActivity) > ttl
+		expired := state.activeCompletes == 0 && now.Sub(state.lastActivity) > ttl
 		state.mu.Unlock()
 		if !expired {
 			return true

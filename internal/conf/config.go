@@ -82,11 +82,34 @@ type Cors struct {
 	AllowHeaders []string `json:"allow_headers" env:"ALLOW_HEADERS"`
 }
 
+type S3AccessKey struct {
+	Name            string   `json:"name,omitempty"`
+	AccessKeyID     string   `json:"access_key_id"`
+	SecretAccessKey string   `json:"secret_access_key"`
+	Buckets         []string `json:"buckets,omitempty"`
+	ReadOnly        bool     `json:"read_only,omitempty"`
+	RateLimit       float64  `json:"rate_limit,omitempty"`
+	Disabled        bool     `json:"disabled,omitempty"`
+}
+
+type S3MetaBackup struct {
+	Enable          bool   `json:"enable" env:"ENABLE"`
+	Path            string `json:"path" env:"PATH"`
+	DebounceSeconds int    `json:"debounce_seconds" env:"DEBOUNCE_SECONDS"`
+	MaxIntervalSec  int    `json:"max_interval_sec" env:"MAX_INTERVAL_SEC"`
+	AutoRestore     bool   `json:"auto_restore" env:"AUTO_RESTORE"`
+}
+
 type S3 struct {
-	Enable       bool   `json:"enable" env:"ENABLE"`
-	Port         int    `json:"port" env:"PORT"`
-	SSL          bool   `json:"ssl" env:"SSL"`
-	MultipartTTL string `json:"multipart_ttl" env:"MULTIPART_TTL"`
+	Enable          bool          `json:"enable" env:"ENABLE"`
+	Port            int           `json:"port" env:"PORT"`
+	SSL             bool          `json:"ssl" env:"SSL"`
+	MultipartTTL    string        `json:"multipart_ttl" env:"MULTIPART_TTL"`
+	DisableRedirect bool          `json:"disable_redirect" env:"DISABLE_REDIRECT"`
+	EmptyDirMarker  bool          `json:"empty_dir_marker" env:"EMPTY_DIR_MARKER"`
+	CleanEmptyDirs  bool          `json:"clean_empty_dirs" env:"CLEAN_EMPTY_DIRS"`
+	AccessKeys      []S3AccessKey `json:"access_keys,omitempty"`
+	MetaBackup      S3MetaBackup  `json:"meta_backup" envPrefix:"META_BACKUP_"`
 }
 
 type FTP struct {
@@ -230,10 +253,20 @@ func DefaultConfig(dataDir string) *Config {
 			AllowHeaders: []string{"*"},
 		},
 		S3: S3{
-			Enable:       false,
-			Port:         5246,
-			SSL:          false,
-			MultipartTTL: "24h",
+			Enable:          false,
+			Port:            5246,
+			SSL:             false,
+			MultipartTTL:    "24h",
+			DisableRedirect: false,
+			EmptyDirMarker:  false,
+			CleanEmptyDirs:  false,
+			MetaBackup: S3MetaBackup{
+				Enable:          false,
+				Path:            "",
+				DebounceSeconds: 60,
+				MaxIntervalSec:  600,
+				AutoRestore:     true,
+			},
 		},
 		FTP: FTP{
 			Enable:                  false,

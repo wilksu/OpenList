@@ -619,6 +619,42 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 	return errors.WithStack(err)
 }
 
+// RemoveEmptyDir removes a directory only when the underlying driver implements
+// driver.RemoveEmptyDir (non-recursive atomic empty-dir removal). Drivers that
+// lack this capability return errs.NotImplement rather than risking recursive
+// deletion of hidden files.
+func RemoveEmptyDir(ctx context.Context, storage driver.Driver, path string) error {
+	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	}
+	s, ok := storage.(driver.RemoveEmptyDir)
+	if !ok {
+		return errs.NotImplement
+	}
+	path = utils.FixAndCleanPath(path)
+	if utils.PathEqual(path, "/") {
+		return errors.New("delete root folder is not allowed")
+	}
+	rawObj, err := Get(ctx, storage, path, true)
+	if err != nil {
+		if errs.IsObjectNotFound(err) {
+			return nil
+		}
+		return errors.WithMessage(err, "failed to get object")
+	}
+	if !rawObj.IsDir() {
+		return errs.NotFolder
+	}
+	if model.ObjHasMask(rawObj, model.NoRemove) {
+		return errors.WithStack(errs.PermissionDenied)
+	}
+	if err := s.RemoveEmptyDir(ctx, model.UnwrapObjName(rawObj)); err != nil {
+		return errors.WithStack(err)
+	}
+	Cache.removeDirectoryObject(storage, stdpath.Dir(path), rawObj)
+	return nil
+}
+
 func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file model.FileStreamer, up driver.UpdateProgress) error {
 	defer func() {
 		if err := file.Close(); err != nil {
