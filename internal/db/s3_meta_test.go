@@ -144,4 +144,21 @@ func TestS3ObjectMetaCRUDAndReplaceAll(t *testing.T) {
 	if err != nil || len(all) != 2 || all[0].Path != "/b/1.txt" || all[1].Path != "/b/2.txt" {
 		t.Fatalf("after ReplaceAll = (%+v, %v)", all, err)
 	}
+
+	// MergeS3ObjectMetaMissing inserts missing rows without clobbering existing ones.
+	merged, err := MergeS3ObjectMetaMissing([]model.S3ObjectMeta{
+		{Path: "/b/1.txt", ETag: `"stale"`, Size: 999},
+		{Path: "/b/3.txt", ETag: `"ccc"`, Size: 30},
+	})
+	if err != nil || merged != 1 {
+		t.Fatalf("MergeS3ObjectMetaMissing = (%d, %v), want (1, nil)", merged, err)
+	}
+	got1, err := GetS3ObjectMeta("/b/1.txt")
+	if err != nil || got1.ETag != `"aaa"` || got1.Size != 10 {
+		t.Fatalf("existing row was overwritten by merge: (%+v, %v)", got1, err)
+	}
+	got3, err := GetS3ObjectMeta("/b/3.txt")
+	if err != nil || got3.ETag != `"ccc"` || got3.Size != 30 {
+		t.Fatalf("missing row was not inserted by merge: (%+v, %v)", got3, err)
+	}
 }

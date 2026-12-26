@@ -318,10 +318,6 @@ func TestEmptyDirMarkerDisabledByDefault(t *testing.T) {
 	}
 }
 
-func (b *s3Backend) getPersistedMetaForTest(fp string) (*model.S3ObjectMeta, error) {
-	return db.GetS3ObjectMeta(fp)
-}
-
 type redirectTestDriver struct {
 	local.Local
 }
