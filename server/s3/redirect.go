@@ -3,7 +3,6 @@
 package s3
 
 import (
-	"context"
 	"net/http"
 	"path"
 	"strings"
@@ -19,6 +18,10 @@ import (
 
 func redirectHandler(next http.Handler, authPairs map[string]string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conf.Conf != nil && conf.Conf.S3.DisableRedirect {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if u, ok := directObjectURL(r, authPairs); ok {
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate")
@@ -52,9 +55,11 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil {
 		return "", false
 	}
-	reqPath := path.Join(bucket.Path, objectName)
-	meta, _ := op.GetNearestMeta(reqPath)
-	ctx := context.WithValue(r.Context(), conf.MetaKey, meta)
+	reqPath, err := resolveBucketObjectPath(bucket.Path, objectName)
+	if err != nil {
+		return "", false
+	}
+	ctx := withNearestMeta(r.Context(), reqPath)
 	storage, err := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
 	if err != nil || common.ShouldProxy(storage, path.Base(reqPath)) {
 		return "", false
@@ -93,7 +98,10 @@ func directUploadURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil {
 		return "", false
 	}
-	reqPath := path.Join(bucket.Path, objectName)
+	reqPath, err := resolveBucketObjectPath(bucket.Path, objectName)
+	if err != nil {
+		return "", false
+	}
 	storage, dstDirActualPath, err := op.GetStorageAndActualPath(path.Dir(reqPath))
 	if err != nil || storage.Config().NoUpload {
 		return "", false

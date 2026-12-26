@@ -25,6 +25,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	hash_extend "github.com/OpenListTeam/OpenList/v4/pkg/utils/hash"
 	"github.com/OpenListTeam/gofakes3"
 	"github.com/ncw/swift/v2"
 	log "github.com/sirupsen/logrus"
@@ -249,18 +250,49 @@ func (b *s3Backend) PutObject(
 	input io.Reader, size int64,
 ) (result gofakes3.PutObjectResult, err error) {
 	md5Hasher := md5.New()
+	var suppliedGCID string
+	var gcidHasher io.Writer
+	var gcidHashSum func() string
+	if size >= 0 {
+		suppliedGCID = parseValidHexHash(getMetaValueCaseInsensitive(meta, "X-Amz-Meta-Gcid"), hash_extend.GCID.Width)
+		if suppliedGCID != "" {
+			h := hash_extend.NewGcid(size)
+			gcidHasher = h
+			gcidHashSum = func() string { return hex.EncodeToString(h.Sum(nil)) }
+		}
+	}
+
 	var body io.Reader = input
 	if input != nil {
-		body = io.TeeReader(input, md5Hasher)
+		if gcidHasher != nil {
+			body = io.TeeReader(input, io.MultiWriter(md5Hasher, gcidHasher))
+		} else {
+			body = io.TeeReader(input, md5Hasher)
+		}
 	}
 	fp, isDir, err := b.putStream(ctx, bucketName, objectName, meta, body, size)
 	if err != nil {
 		return result, err
 	}
 	if !isDir {
+		// If the underlying driver completed via rapid upload (for example,
+		// Thunder hitting instant upload when X-Amz-Meta-Gcid was supplied),
+		// drain any unread bytes so both md5Hasher and gofakes3's hashingReader
+		// compute the true object MD5 and catch Content-MD5 / body errors.
 		if body != nil {
 			if _, err := utils.CopyWithBuffer(io.Discard, body); err != nil {
 				return result, err
+			}
+		}
+		if suppliedGCID != "" && gcidHashSum != nil {
+			actualGCID := gcidHashSum()
+			if !strings.EqualFold(actualGCID, suppliedGCID) {
+				// Client supplied a GCID that does not match the uploaded body.
+				// Clean up any mismatched rapid-uploaded object and reject so
+				// we never persist metadata for different remote content.
+				_ = fs.Remove(withNearestMeta(ctx, fp), fp)
+				b.deleteObjectMeta(fp)
+				return result, gofakes3.ErrBadDigest
 			}
 		}
 		md5Hex := hex.EncodeToString(md5Hasher.Sum(nil))
@@ -339,11 +371,19 @@ func (b *s3Backend) putStream(
 		ti = time.Now()
 	}
 
+	var hashInfo utils.HashInfo
+	if size >= 0 {
+		if gcid := parseValidHexHash(getMetaValueCaseInsensitive(meta, "X-Amz-Meta-Gcid"), hash_extend.GCID.Width); gcid != "" {
+			hashInfo = utils.NewHashInfo(hash_extend.GCID, gcid)
+		}
+	}
+
 	obj := model.Object{
 		Name:     path.Base(fp),
 		Size:     size,
 		Modified: ti,
 		Ctime:    time.Now(),
+		HashInfo: hashInfo,
 	}
 	// Check if system file should be ignored
 	if setting.GetBool(conf.IgnoreSystemFiles) && utils.IsSystemFile(obj.Name) {
@@ -364,6 +404,17 @@ func (b *s3Backend) putStream(
 	}
 
 	return fp, false, nil
+}
+
+func parseValidHexHash(raw string, expectedLen int) string {
+	s := strings.TrimSpace(raw)
+	if len(s) != expectedLen {
+		return ""
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return ""
+	}
+	return strings.ToLower(s)
 }
 
 // DeleteMulti deletes multiple objects in a single request.

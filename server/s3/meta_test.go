@@ -1,11 +1,14 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -312,6 +315,78 @@ func TestEmptyDirMarkerDisabledByDefault(t *testing.T) {
 	}
 	if len(got.Contents) != 1 || got.Contents[0].Key != "empty/"+emptyObjectName {
 		t.Fatalf("expected legacy marker when EmptyDirMarker=true, got %+v", got.Contents)
+	}
+}
+
+func (b *s3Backend) getPersistedMetaForTest(fp string) (*model.S3ObjectMeta, error) {
+	return db.GetS3ObjectMeta(fp)
+}
+
+type redirectTestDriver struct {
+	local.Local
+}
+
+func (d *redirectTestDriver) Config() driver.Config {
+	c := d.Local.Config()
+	c.Name = "S3RedirectTestLocal"
+	c.OnlyProxy = false
+	c.NoLinkURL = false
+	return c
+}
+
+func (d *redirectTestDriver) Link(context.Context, model.Obj, model.LinkArgs) (*model.Link, error) {
+	return &model.Link{URL: "https://cdn.example.com/direct-object"}, nil
+}
+
+func TestRedirectHandlerRespectsDisableRedirect(t *testing.T) {
+	ctx := context.Background()
+	op.RegisterDriver(func() driver.Driver { return &redirectTestDriver{} })
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addition, _ := json.Marshal(struct {
+		RootFolderPath string `json:"root_folder_path"`
+	}{RootFolderPath: root})
+	mount := "/" + sanitizeTestName(t.Name())
+	if _, err := op.CreateStorage(ctx, model.Storage{
+		Driver:    "S3RedirectTestLocal",
+		MountPath: mount,
+		Addition:  string(addition),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := op.SaveSettingItem(&model.SettingItem{
+		Key:   conf.S3Buckets,
+		Value: `[{"name":"redir","path":"` + mount + `"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied"))
+	})
+	handler := redirectHandler(next, nil)
+
+	prev := conf.Conf.S3.DisableRedirect
+	t.Cleanup(func() { conf.Conf.S3.DisableRedirect = prev })
+
+	// Default (DisableRedirect=false): 302 redirect.
+	conf.Conf.S3.DisableRedirect = false
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/redir/f.txt", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://cdn.example.com/direct-object" {
+		t.Fatalf("with DisableRedirect=false: status=%d location=%q, want 302", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// DisableRedirect=true: falls through to next handler (proxy).
+	conf.Conf.S3.DisableRedirect = true
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/redir/f.txt", nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), []byte("proxied")) {
+		t.Fatalf("with DisableRedirect=true: status=%d body=%q, want 200 proxied", rec.Code, rec.Body.String())
 	}
 }
 

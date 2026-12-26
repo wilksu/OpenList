@@ -101,16 +101,7 @@ func MultipartInit(c *gin.Context) {
 		common.ErrorResp(c, errs.UploadNotSupported, 405)
 		return
 	}
-	h := make(map[*utils.HashType]string)
-	if md5 := c.GetHeader("X-File-Md5"); md5 != "" {
-		h[utils.MD5] = md5
-	}
-	if sha1 := c.GetHeader("X-File-Sha1"); sha1 != "" {
-		h[utils.SHA1] = sha1
-	}
-	if sha256 := c.GetHeader("X-File-Sha256"); sha256 != "" {
-		h[utils.SHA256] = sha256
-	}
+	h := extractUploadHashes(c)
 	mimetype := c.GetHeader("Content-Type")
 	if len(mimetype) == 0 {
 		mimetype = utils.GetMimeType(name)

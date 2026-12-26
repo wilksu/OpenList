@@ -232,3 +232,76 @@ func TestMultipartCompleteAvoidsSecondTempCopyForGCIDDriver(t *testing.T) {
 		t.Fatalf("assembled content length = %d, want %d", len(gotBytes), len(full))
 	}
 }
+
+func TestPutObjectWithClientSuppliedGCIDPassThroughAndRapidUpload(t *testing.T) {
+	ctx := context.Background()
+	payload := "client-prehashed-stream-payload"
+	h := hash_extend.NewGcid(int64(len(payload)))
+	_, _ = h.Write([]byte(payload))
+	wantGCID := hex.EncodeToString(h.Sum(nil))
+
+	// Case 1: Normal streaming upload with X-Amz-Meta-Gcid skips CacheFullAndHash.
+	state := &gcidDriverState{}
+	b, root := setupGCIDTestBackend(t, state)
+	if _, err := b.PutObject(ctx, "gcidb", "direct.txt", map[string]string{
+		"X-Amz-Meta-Gcid": strings.ToUpper(wantGCID),
+	}, strings.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("PutObject: %+v", err)
+	}
+	if !state.sawPreSuppliedGCID || state.computedGCID != wantGCID {
+		t.Fatalf("expected pre-supplied GCID %q, got saw=%v val=%q", wantGCID, state.sawPreSuppliedGCID, state.computedGCID)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "direct.txt"))
+	if err != nil || string(got) != payload {
+		t.Fatalf("stored file = (%q, %v), want %q", got, err, payload)
+	}
+
+	// Case 2: Rapid upload early return still drains body so persisted ETag is true MD5.
+	state.sawPreSuppliedGCID = false
+	state.simulateRapidUpload = true
+	if _, err := b.PutObject(ctx, "gcidb", "rapid.txt", map[string]string{
+		"X-Amz-Meta-Gcid": wantGCID,
+	}, strings.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("rapid PutObject: %+v", err)
+	}
+	if !state.sawPreSuppliedGCID {
+		t.Fatal("expected pre-supplied GCID on rapid upload")
+	}
+	// Verify true MD5 was persisted in DB (not empty-body MD5).
+	bucket, _ := getBucketByName("gcidb")
+	rec, err := b.getPersistedMetaForTest(bucket.Path + "/rapid.txt")
+	if err != nil {
+		t.Fatalf("expected persisted meta for rapid.txt: %v", err)
+	}
+	if rec.ETag != md5Quoted(payload) {
+		t.Fatalf("rapid upload persisted ETag = %q, want true MD5 %q", rec.ETag, md5Quoted(payload))
+	}
+}
+
+func TestPutObjectRejectsMismatchedClientGCID(t *testing.T) {
+	ctx := context.Background()
+	otherContent := "AAAA-different-remote-content-!!"
+	bodyContent := "BBBB-actual-uploaded-body-bytes!" // same length (32 bytes), different bytes
+
+	h := hash_extend.NewGcid(int64(len(otherContent)))
+	_, _ = h.Write([]byte(otherContent))
+	mismatchedGCID := hex.EncodeToString(h.Sum(nil))
+
+	state := &gcidDriverState{simulateRapidUpload: true}
+	b, root := setupGCIDTestBackend(t, state)
+
+	_, err := b.PutObject(ctx, "gcidb", "spoofed.txt", map[string]string{
+		"X-Amz-Meta-Gcid": mismatchedGCID,
+	}, strings.NewReader(bodyContent), int64(len(bodyContent)))
+	if err != gofakes3.ErrBadDigest {
+		t.Fatalf("mismatched GCID PutObject err = %v, want gofakes3.ErrBadDigest", err)
+	}
+	// Wrongly-linked object must be removed and no fake ETag persisted.
+	if _, statErr := os.Stat(filepath.Join(root, "spoofed.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected mismatched rapid-uploaded object to be removed, stat err = %v", statErr)
+	}
+	bucket, _ := getBucketByName("gcidb")
+	if rec, recErr := b.getPersistedMetaForTest(bucket.Path + "/spoofed.txt"); recErr == nil && rec != nil {
+		t.Fatalf("expected no persisted metadata after mismatched GCID rejection, got %+v", rec)
+	}
+}
