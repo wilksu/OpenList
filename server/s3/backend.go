@@ -51,7 +51,7 @@ func newBackend() gofakes3.Backend {
 		uploads: new(sync.Map),
 		listDir: getDirEntries,
 	}
-	b.startReaper()
+	b.startReaper(context.Background())
 	return b
 }
 
