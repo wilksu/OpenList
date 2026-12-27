@@ -25,6 +25,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	hash_extend "github.com/OpenListTeam/OpenList/v4/pkg/utils/hash"
 	"github.com/OpenListTeam/gofakes3"
 	"github.com/ncw/swift/v2"
 	log "github.com/sirupsen/logrus"
@@ -248,12 +249,33 @@ func (b *s3Backend) PutObject(
 	meta map[string]string,
 	input io.Reader, size int64,
 ) (result gofakes3.PutObjectResult, err error) {
+	isDir := strings.HasSuffix(objectName, "/")
+	if !isDir {
+		if suppliedGCID := extractSuppliedGCID(meta, size); suppliedGCID != "" {
+			staged, err := stageAndVerifyPutBody(input, size, suppliedGCID)
+			if err != nil {
+				return result, err
+			}
+			defer func() { _ = staged.Close() }()
+
+			fp, _, err := b.putStream(ctx, bucketName, objectName, meta, staged.file, size, staged.gcid)
+			if err != nil {
+				return result, err
+			}
+			etag := fmt.Sprintf("%q", staged.md5Hex)
+			if err := b.persistObjectMeta(ctx, fp, etag, staged.md5Hex, meta, size); err != nil {
+				return result, err
+			}
+			return result, nil
+		}
+	}
+
 	md5Hasher := md5.New()
 	var body io.Reader = input
 	if input != nil {
 		body = io.TeeReader(input, md5Hasher)
 	}
-	fp, isDir, err := b.putStream(ctx, bucketName, objectName, meta, body, size)
+	fp, isDir, err := b.putStream(ctx, bucketName, objectName, meta, body, size, "")
 	if err != nil {
 		return result, err
 	}
@@ -274,11 +296,12 @@ func (b *s3Backend) PutObject(
 
 // putStream stores the given object into the underlying storage. It is shared
 // by PutObject and the multipart-upload Complete step so both paths apply the
-// same directory creation, metadata and ignore rules.
+// same directory creation, metadata and ignore rules. Callers MUST only pass a
+// verifiedGCID whose value has been verified against the exact payload bytes.
 func (b *s3Backend) putStream(
 	ctx context.Context, bucketName, objectName string,
 	meta map[string]string,
-	input io.Reader, size int64,
+	input io.Reader, size int64, verifiedGCID string,
 ) (string, bool, error) {
 	bucket, err := getBucketByName(bucketName)
 	if err != nil {
@@ -341,11 +364,17 @@ func (b *s3Backend) putStream(
 		ti = time.Now()
 	}
 
+	var hashInfo utils.HashInfo
+	if size >= 0 && verifiedGCID != "" {
+		hashInfo = utils.NewHashInfo(hash_extend.GCID, verifiedGCID)
+	}
+
 	obj := model.Object{
 		Name:     path.Base(fp),
 		Size:     size,
 		Modified: ti,
 		Ctime:    time.Now(),
+		HashInfo: hashInfo,
 	}
 	// Check if system file should be ignored
 	if setting.GetBool(conf.IgnoreSystemFiles) && utils.IsSystemFile(obj.Name) {

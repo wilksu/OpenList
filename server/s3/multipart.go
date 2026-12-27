@@ -256,7 +256,17 @@ func (b *s3Backend) CompleteMultipartUpload(ctx context.Context, bucket, object 
 		}
 	}()
 
-	fp, isDir, err := b.putStream(ctx, bucket, object, state.meta, combined, total)
+	var verifiedGCID string
+	if !strings.HasSuffix(object, "/") {
+		if suppliedGCID := extractSuppliedGCID(state.meta, total); suppliedGCID != "" {
+			if err := verifyMultipartGCID(combined, total, suppliedGCID); err != nil {
+				return "", "", err
+			}
+			verifiedGCID = suppliedGCID
+		}
+	}
+
+	fp, isDir, err := b.putStream(ctx, bucket, object, state.meta, combined, total, verifiedGCID)
 	if err != nil {
 		// Leave the upload in place so the client may retry completion, per
 		// the gofakes3 MultipartBackend contract.

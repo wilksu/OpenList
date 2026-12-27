@@ -3,7 +3,6 @@
 package s3
 
 import (
-	"context"
 	"net/http"
 	"path"
 	"strings"
@@ -19,6 +18,10 @@ import (
 
 func redirectHandler(next http.Handler, authPairs map[string]string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conf.Conf != nil && conf.Conf.S3.DisableRedirect {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if u, ok := directObjectURL(r, authPairs); ok {
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate")
@@ -37,11 +40,38 @@ func redirectHandler(next http.Handler, authPairs map[string]string) http.Handle
 	})
 }
 
+func hasConditionalReadHeader(h http.Header) bool {
+	return hasHeader(h, "If-Match") ||
+		hasHeader(h, "If-None-Match") ||
+		hasHeader(h, "If-Modified-Since") ||
+		hasHeader(h, "If-Unmodified-Since") ||
+		hasHeader(h, "If-Range")
+}
+
+func hasConditionalOrIntegrityWriteHeader(h http.Header) bool {
+	return hasHeader(h, "If-Match") ||
+		hasHeader(h, "If-None-Match") ||
+		hasHeader(h, "If-Unmodified-Since") ||
+		hasHeader(h, "Content-MD5") ||
+		hasHeader(h, "X-Amz-Meta-Gcid")
+}
+
+func isStreamingChunkedUpload(h http.Header) bool {
+	sha := strings.ToUpper(strings.TrimSpace(h.Get("X-Amz-Content-Sha256")))
+	if strings.HasPrefix(sha, "STREAMING-") {
+		return true
+	}
+	if hasHeader(h, "X-Amz-Decoded-Content-Length") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(h.Get("Content-Encoding")), "aws-chunked")
+}
+
 func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool) {
 	if r.Method != http.MethodGet {
 		return "", false
 	}
-	if hasNonObjectQuery(r) || !s3RequestAuthorized(r, authPairs) {
+	if hasNonObjectQuery(r) || hasConditionalReadHeader(r.Header) || !s3RequestAuthorized(r, authPairs) {
 		return "", false
 	}
 	bucketName, objectName, ok := parseObjectPath(r.URL.Path)
@@ -52,9 +82,11 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil {
 		return "", false
 	}
-	reqPath := path.Join(bucket.Path, objectName)
-	meta, _ := op.GetNearestMeta(reqPath)
-	ctx := context.WithValue(r.Context(), conf.MetaKey, meta)
+	reqPath, err := resolveBucketObjectPath(bucket.Path, objectName)
+	if err != nil {
+		return "", false
+	}
+	ctx := withNearestMeta(r.Context(), reqPath)
 	storage, err := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
 	if err != nil || common.ShouldProxy(storage, path.Base(reqPath)) {
 		return "", false
@@ -78,11 +110,10 @@ func directUploadURL(r *http.Request, authPairs map[string]string) (string, bool
 	if r.Method != http.MethodPut || r.ContentLength < 0 {
 		return "", false
 	}
-	if hasNonObjectQuery(r) || !s3RequestAuthorized(r, authPairs) {
+	if hasNonObjectQuery(r) || hasConditionalOrIntegrityWriteHeader(r.Header) || !s3RequestAuthorized(r, authPairs) {
 		return "", false
 	}
-	if r.Header.Get("X-Amz-Copy-Source") != "" ||
-		r.Header.Get("X-Amz-Content-Sha256") == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
+	if hasHeader(r.Header, "X-Amz-Copy-Source") || isStreamingChunkedUpload(r.Header) {
 		return "", false
 	}
 	bucketName, objectName, ok := parseObjectPath(r.URL.Path)
@@ -93,7 +124,10 @@ func directUploadURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil {
 		return "", false
 	}
-	reqPath := path.Join(bucket.Path, objectName)
+	reqPath, err := resolveBucketObjectPath(bucket.Path, objectName)
+	if err != nil {
+		return "", false
+	}
 	storage, dstDirActualPath, err := op.GetStorageAndActualPath(path.Dir(reqPath))
 	if err != nil || storage.Config().NoUpload {
 		return "", false

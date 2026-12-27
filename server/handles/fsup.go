@@ -2,6 +2,7 @@ package handles
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/task"
 	"github.com/OpenListTeam/OpenList/v4/pkg/torrent"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	hash_extend "github.com/OpenListTeam/OpenList/v4/pkg/utils/hash"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/gin-gonic/gin"
 )
@@ -42,6 +44,34 @@ func shouldIgnoreSystemFile(filename string) bool {
 		return utils.IsSystemFile(filename)
 	}
 	return false
+}
+
+func parseValidGCIDHeader(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) != hash_extend.GCID.Width {
+		return ""
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return ""
+	}
+	return strings.ToLower(s)
+}
+
+func extractUploadHashes(c *gin.Context) map[*utils.HashType]string {
+	h := make(map[*utils.HashType]string)
+	if md5 := c.GetHeader("X-File-Md5"); md5 != "" {
+		h[utils.MD5] = md5
+	}
+	if sha1 := c.GetHeader("X-File-Sha1"); sha1 != "" {
+		h[utils.SHA1] = sha1
+	}
+	if sha256 := c.GetHeader("X-File-Sha256"); sha256 != "" {
+		h[utils.SHA256] = sha256
+	}
+	if gcid := parseValidGCIDHeader(c.GetHeader("X-File-Gcid")); gcid != "" {
+		h[hash_extend.GCID] = gcid
+	}
+	return h
 }
 
 func FsStream(c *gin.Context) {
@@ -89,16 +119,7 @@ func FsStream(c *gin.Context) {
 			}
 		}
 	}
-	h := make(map[*utils.HashType]string)
-	if md5 := c.GetHeader("X-File-Md5"); md5 != "" {
-		h[utils.MD5] = md5
-	}
-	if sha1 := c.GetHeader("X-File-Sha1"); sha1 != "" {
-		h[utils.SHA1] = sha1
-	}
-	if sha256 := c.GetHeader("X-File-Sha256"); sha256 != "" {
-		h[utils.SHA256] = sha256
-	}
+	h := extractUploadHashes(c)
 	mimetype := c.GetHeader("Content-Type")
 	if len(mimetype) == 0 {
 		mimetype = utils.GetMimeType(name)
@@ -217,16 +238,7 @@ func FsForm(c *gin.Context) {
 		common.ErrorStrResp(c, errs.IgnoredSystemFile.Error(), 403)
 		return
 	}
-	h := make(map[*utils.HashType]string)
-	if md5 := c.GetHeader("X-File-Md5"); md5 != "" {
-		h[utils.MD5] = md5
-	}
-	if sha1 := c.GetHeader("X-File-Sha1"); sha1 != "" {
-		h[utils.SHA1] = sha1
-	}
-	if sha256 := c.GetHeader("X-File-Sha256"); sha256 != "" {
-		h[utils.SHA256] = sha256
-	}
+	h := extractUploadHashes(c)
 	mimetype := file.Header.Get("Content-Type")
 	if len(mimetype) == 0 {
 		mimetype = utils.GetMimeType(name)

@@ -1,8 +1,10 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -234,6 +236,42 @@ func TestEmptyDirMarkerDisabledByDefault(t *testing.T) {
 	got, err = b.listPage(context.Background(), "/bucket", "empty", "", false, gofakes3.ListBucketPage{MaxKeys: 10})
 	if err != nil || len(got.Contents) != 1 || got.Contents[0].Key != "empty/"+emptyObjectName {
 		t.Fatalf("EmptyDirMarker=true got (%+v, %v), want legacy marker", got, err)
+	}
+}
+
+func TestRedirectHandlerRespectsDisableRedirect(t *testing.T) {
+	_, root := setupHookBucket(t, "S3RedirectTestLocal", "redir", localDriverHooks{
+		config: func(c driver.Config) driver.Config {
+			c.OnlyProxy = false
+			c.NoLinkURL = false
+			return c
+		},
+		link: func(context.Context, *local.Local, model.Obj, model.LinkArgs) (*model.Link, error) {
+			return &model.Link{URL: "https://cdn.example.com/direct-object"}, nil
+		},
+	})
+	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := redirectHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied"))
+	}), nil)
+
+	prev := conf.Conf.S3.DisableRedirect
+	t.Cleanup(func() { conf.Conf.S3.DisableRedirect = prev })
+
+	conf.Conf.S3.DisableRedirect = false
+	rec := doHTTP(handler, http.MethodGet, "/redir/f.txt", "", nil)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://cdn.example.com/direct-object" {
+		t.Fatalf("with DisableRedirect=false: status=%d location=%q, want 302", rec.Code, rec.Header().Get("Location"))
+	}
+
+	conf.Conf.S3.DisableRedirect = true
+	rec = doHTTP(handler, http.MethodGet, "/redir/f.txt", "", nil)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), []byte("proxied")) {
+		t.Fatalf("with DisableRedirect=true: status=%d body=%q, want 200 proxied", rec.Code, rec.Body.String())
 	}
 }
 
