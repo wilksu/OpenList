@@ -223,16 +223,36 @@ func (b *s3Backend) persistObjectMeta(ctx context.Context, fp, etag, md5Hex stri
 		RemoteModTime: remoteModTime,
 		UpdatedAt:     time.Now().UTC(),
 	}
+	if b != nil && b.metaBackup != nil {
+		b.metaBackup.RLockMetaOp()
+		defer b.metaBackup.RUnlockMetaOp()
+	}
 	if err := upsertS3ObjectMetaFn(rec); err != nil {
 		log.Warnf("s3 meta: failed to persist metadata for %s: %v", fp, err)
 		return err
 	}
+	if b != nil && b.metaBackup != nil {
+		b.metaBackup.ClearDeletedPath(fp)
+	}
+	b.notifyMetaChanged()
 	return nil
 }
 
 func (b *s3Backend) deleteObjectMeta(fp string) {
+	if b != nil && b.metaBackup != nil {
+		b.metaBackup.RLockMetaOp()
+		defer b.metaBackup.RUnlockMetaOp()
+		b.metaBackup.RecordDeletedPath(fp)
+	}
 	if err := db.DeleteS3ObjectMeta(fp); err != nil {
 		log.Warnf("s3 meta: failed to delete metadata for %s: %v", fp, err)
 		return
+	}
+	b.notifyMetaChanged()
+}
+
+func (b *s3Backend) notifyMetaChanged() {
+	if b != nil && b.onMetaChanged != nil {
+		b.onMetaChanged()
 	}
 }

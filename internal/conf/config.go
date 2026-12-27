@@ -92,6 +92,14 @@ type S3AccessKey struct {
 	Disabled        bool     `json:"disabled,omitempty"`
 }
 
+type S3MetaBackup struct {
+	Enable          bool   `json:"enable" env:"ENABLE"`
+	Path            string `json:"path" env:"PATH"`
+	DebounceSeconds int    `json:"debounce_seconds" env:"DEBOUNCE_SECONDS"`
+	MaxIntervalSec  int    `json:"max_interval_sec" env:"MAX_INTERVAL_SEC"`
+	AutoRestore     bool   `json:"auto_restore" env:"AUTO_RESTORE"`
+}
+
 type S3 struct {
 	Enable          bool          `json:"enable" env:"ENABLE"`
 	Port            int           `json:"port" env:"PORT"`
@@ -101,6 +109,7 @@ type S3 struct {
 	EmptyDirMarker  bool          `json:"empty_dir_marker" env:"EMPTY_DIR_MARKER"`
 	CleanEmptyDirs  bool          `json:"clean_empty_dirs" env:"CLEAN_EMPTY_DIRS"`
 	AccessKeys      []S3AccessKey `json:"access_keys,omitempty"`
+	MetaBackup      S3MetaBackup  `json:"meta_backup" envPrefix:"META_BACKUP_"`
 }
 
 type FTP struct {
@@ -251,6 +260,13 @@ func DefaultConfig(dataDir string) *Config {
 			DisableRedirect: false,
 			EmptyDirMarker:  false,
 			CleanEmptyDirs:  false,
+			MetaBackup: S3MetaBackup{
+				Enable:          false,
+				Path:            "",
+				DebounceSeconds: 60,
+				MaxIntervalSec:  600,
+				AutoRestore:     true,
+			},
 		},
 		FTP: FTP{
 			Enable:                  false,

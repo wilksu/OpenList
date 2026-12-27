@@ -145,3 +145,38 @@ func ReplaceAllS3ObjectMeta(records []model.S3ObjectMeta) error {
 		return nil
 	})
 }
+
+// MergeS3ObjectMetaMissing inserts restored S3 object metadata rows that do not
+// already exist in the table (OnConflict DoNothing on path_hash), preserving
+// any newer metadata written concurrently while a startup auto-restore was
+// downloading the snapshot.
+func MergeS3ObjectMetaMissing(records []model.S3ObjectMeta) (int, error) {
+	if db == nil || len(records) == 0 {
+		return 0, nil
+	}
+	var inserted int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		batch := make([]model.S3ObjectMeta, len(records))
+		for i, r := range records {
+			r.ID = 0
+			r.PathHash = model.HashS3ObjectPath(r.Path)
+			if r.UpdatedAt.IsZero() {
+				r.UpdatedAt = time.Now().UTC()
+			}
+			batch[i] = r
+		}
+		res := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "path_hash"}},
+			DoNothing: true,
+		}).CreateInBatches(batch, 200)
+		if res.Error != nil {
+			return errors.Wrap(res.Error, "failed to merge restored s3 object metadata")
+		}
+		inserted = res.RowsAffected
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int(inserted), nil
+}
