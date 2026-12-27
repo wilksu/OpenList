@@ -14,10 +14,8 @@ import (
 	"testing"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/local"
-	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	hash_extend "github.com/OpenListTeam/OpenList/v4/pkg/utils/hash"
 	"github.com/OpenListTeam/gofakes3"
@@ -228,8 +226,7 @@ func TestPutObjectRejectsMismatchedClientGCID(t *testing.T) {
 
 func TestPutObjectOverwriteWithMismatchedGCIDPreservesOriginal(t *testing.T) {
 	ctx := context.Background()
-	_ = op.SaveSettingItem(&model.SettingItem{Key: conf.S3AccessKeyId, Value: ""})
-	_ = op.SaveSettingItem(&model.SettingItem{Key: conf.S3SecretAccessKey, Value: ""})
+	resetS3AuthSettings(t)
 	_, localRoot := setupMultipartBackend(t)
 
 	for _, tc := range []struct {
@@ -353,8 +350,7 @@ func TestMultipartCompleteRejectsMismatchedClientGCIDAndPreservesOriginal(t *tes
 
 func TestHTTPMultipartGCIDRejectionAndDBErrorRetry(t *testing.T) {
 	ctx := context.Background()
-	_ = op.SaveSettingItem(&model.SettingItem{Key: conf.S3AccessKeyId, Value: ""})
-	_ = op.SaveSettingItem(&model.SettingItem{Key: conf.S3SecretAccessKey, Value: ""})
+	resetS3AuthSettings(t)
 
 	state := &gcidDriverState{simulateRapidUpload: true}
 	_, root := setupGCIDTestBackend(t, state)

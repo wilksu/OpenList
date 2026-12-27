@@ -257,7 +257,7 @@ func TestRedirectHandlerRespectsDisableRedirect(t *testing.T) {
 	handler := redirectHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("proxied"))
-	}), nil)
+	}))
 
 	prev := conf.Conf.S3.DisableRedirect
 	t.Cleanup(func() { conf.Conf.S3.DisableRedirect = prev })

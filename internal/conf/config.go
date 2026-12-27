@@ -82,14 +82,25 @@ type Cors struct {
 	AllowHeaders []string `json:"allow_headers" env:"ALLOW_HEADERS"`
 }
 
+type S3AccessKey struct {
+	Name            string   `json:"name,omitempty"`
+	AccessKeyID     string   `json:"access_key_id"`
+	SecretAccessKey string   `json:"secret_access_key"`
+	Buckets         []string `json:"buckets,omitempty"`
+	ReadOnly        bool     `json:"read_only,omitempty"`
+	RateLimit       float64  `json:"rate_limit,omitempty"`
+	Disabled        bool     `json:"disabled,omitempty"`
+}
+
 type S3 struct {
-	Enable          bool   `json:"enable" env:"ENABLE"`
-	Port            int    `json:"port" env:"PORT"`
-	SSL             bool   `json:"ssl" env:"SSL"`
-	MultipartTTL    string `json:"multipart_ttl" env:"MULTIPART_TTL"`
-	DisableRedirect bool   `json:"disable_redirect" env:"DISABLE_REDIRECT"`
-	EmptyDirMarker  bool   `json:"empty_dir_marker" env:"EMPTY_DIR_MARKER"`
-	CleanEmptyDirs  bool   `json:"clean_empty_dirs" env:"CLEAN_EMPTY_DIRS"`
+	Enable          bool          `json:"enable" env:"ENABLE"`
+	Port            int           `json:"port" env:"PORT"`
+	SSL             bool          `json:"ssl" env:"SSL"`
+	MultipartTTL    string        `json:"multipart_ttl" env:"MULTIPART_TTL"`
+	DisableRedirect bool          `json:"disable_redirect" env:"DISABLE_REDIRECT"`
+	EmptyDirMarker  bool          `json:"empty_dir_marker" env:"EMPTY_DIR_MARKER"`
+	CleanEmptyDirs  bool          `json:"clean_empty_dirs" env:"CLEAN_EMPTY_DIRS"`
+	AccessKeys      []S3AccessKey `json:"access_keys,omitempty"`
 }
 
 type FTP struct {

@@ -13,23 +13,22 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
-	"github.com/OpenListTeam/gofakes3/signature"
 )
 
-func redirectHandler(next http.Handler, authPairs map[string]string) http.Handler {
+func redirectHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if conf.Conf != nil && conf.Conf.S3.DisableRedirect {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if u, ok := directObjectURL(r, authPairs); ok {
+		if u, ok := directObjectURL(r); ok {
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate")
 			w.Header().Set("Location", u)
 			w.WriteHeader(http.StatusFound)
 			return
 		}
-		if u, ok := directUploadURL(r, authPairs); ok {
+		if u, ok := directUploadURL(r); ok {
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("Location", u)
 			w.Header().Set("Cache-Control", "no-store")
@@ -67,11 +66,8 @@ func isStreamingChunkedUpload(h http.Header) bool {
 	return strings.Contains(strings.ToLower(h.Get("Content-Encoding")), "aws-chunked")
 }
 
-func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool) {
-	if r.Method != http.MethodGet {
-		return "", false
-	}
-	if hasNonObjectQuery(r) || hasConditionalReadHeader(r.Header) || !s3RequestAuthorized(r, authPairs) {
+func directObjectURL(r *http.Request) (string, bool) {
+	if r.Method != http.MethodGet || hasNonObjectQuery(r) || hasConditionalReadHeader(r.Header) {
 		return "", false
 	}
 	bucketName, objectName, ok := parseObjectPath(r.URL.Path)
@@ -80,6 +76,9 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	}
 	bucket, err := getBucketByName(bucketName)
 	if err != nil {
+		return "", false
+	}
+	if key := s3AccessKeyFromContext(r.Context()); !allowsBucket(key, bucketName) {
 		return "", false
 	}
 	reqPath, err := resolveBucketObjectPath(bucket.Path, objectName)
@@ -106,11 +105,8 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	return link.URL, true
 }
 
-func directUploadURL(r *http.Request, authPairs map[string]string) (string, bool) {
-	if r.Method != http.MethodPut || r.ContentLength < 0 {
-		return "", false
-	}
-	if hasNonObjectQuery(r) || hasConditionalOrIntegrityWriteHeader(r.Header) || !s3RequestAuthorized(r, authPairs) {
+func directUploadURL(r *http.Request) (string, bool) {
+	if r.Method != http.MethodPut || r.ContentLength < 0 || hasNonObjectQuery(r) || hasConditionalOrIntegrityWriteHeader(r.Header) {
 		return "", false
 	}
 	if hasHeader(r.Header, "X-Amz-Copy-Source") || isStreamingChunkedUpload(r.Header) {
@@ -118,6 +114,9 @@ func directUploadURL(r *http.Request, authPairs map[string]string) (string, bool
 	}
 	bucketName, objectName, ok := parseObjectPath(r.URL.Path)
 	if !ok || strings.HasSuffix(objectName, "/") {
+		return "", false
+	}
+	if key := s3AccessKeyFromContext(r.Context()); key != nil && (key.ReadOnly || !allowsBucket(key, bucketName)) {
 		return "", false
 	}
 	bucket, err := getBucketByName(bucketName)
@@ -187,24 +186,4 @@ func hasNonObjectQuery(r *http.Request) bool {
 		return true
 	}
 	return false
-}
-
-func s3RequestAuthorized(r *http.Request, authPairs map[string]string) bool {
-	if len(authPairs) == 0 {
-		return true
-	}
-	// Verify against the keys this server was configured with. V4SignVerify and
-	// V2SignVerify read the signature package's process-wide key store, which
-	// gofakes3 never writes (keys are kept per instance), so they always
-	// returned InvalidAccessKeyId and the 302/307 direct-transfer redirects
-	// never ran. Same V4-then-V2 order the auth middleware uses.
-	lookup := func(accessKey string) (string, bool) {
-		secret, ok := authPairs[accessKey]
-		return secret, ok
-	}
-	result := signature.V4SignVerifyWithLookup(r, lookup)
-	if result == signature.ErrUnsupportAlgorithm {
-		result = signature.V2SignVerifyWithLookup(r, lookup)
-	}
-	return result == signature.ErrNone
 }
