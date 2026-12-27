@@ -30,5 +30,10 @@ func NewServerWithPathPrefix(ctx context.Context, pathPrefix string) (h http.Han
 		gofakes3.WithIntegrityCheck(true), // Check Content-MD5 if supplied
 	)
 
-	return s3AuthPolicyMiddleware(redirectHandler(rangeStatusHandler(faker.Server())), pathPrefix), nil
+	return s3AuthPolicyMiddleware(
+		s3RequestGuardMiddleware(
+			redirectHandler(rangeStatusHandler(faker.Server())),
+		),
+		pathPrefix,
+	), nil
 }
