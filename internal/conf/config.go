@@ -83,10 +83,12 @@ type Cors struct {
 }
 
 type S3 struct {
-	Enable       bool   `json:"enable" env:"ENABLE"`
-	Port         int    `json:"port" env:"PORT"`
-	SSL          bool   `json:"ssl" env:"SSL"`
-	MultipartTTL string `json:"multipart_ttl" env:"MULTIPART_TTL"`
+	Enable         bool   `json:"enable" env:"ENABLE"`
+	Port           int    `json:"port" env:"PORT"`
+	SSL            bool   `json:"ssl" env:"SSL"`
+	MultipartTTL   string `json:"multipart_ttl" env:"MULTIPART_TTL"`
+	EmptyDirMarker bool   `json:"empty_dir_marker" env:"EMPTY_DIR_MARKER"`
+	CleanEmptyDirs bool   `json:"clean_empty_dirs" env:"CLEAN_EMPTY_DIRS"`
 }
 
 type FTP struct {
@@ -230,10 +232,12 @@ func DefaultConfig(dataDir string) *Config {
 			AllowHeaders: []string{"*"},
 		},
 		S3: S3{
-			Enable:       false,
-			Port:         5246,
-			SSL:          false,
-			MultipartTTL: "24h",
+			Enable:         false,
+			Port:           5246,
+			SSL:            false,
+			MultipartTTL:   "24h",
+			EmptyDirMarker: false,
+			CleanEmptyDirs: false,
 		},
 		FTP: FTP{
 			Enable:                  false,

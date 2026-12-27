@@ -1,0 +1,300 @@
+package s3
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/drivers/local"
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	hash_extend "github.com/OpenListTeam/OpenList/v4/pkg/utils/hash"
+	"github.com/OpenListTeam/gofakes3"
+)
+
+func TestS3PersistentMetaAndETagAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	b, localRoot := setupMultipartBackend(t)
+
+	content := "hello persistent s3 metadata"
+	wantETag := md5Quoted(content)
+	meta := map[string]string{
+		"Content-Type":     "text/plain",
+		"X-Amz-Meta-Mtime": "1700001234.5",
+		"X-Amz-Meta-Tag":   "sync-test",
+	}
+
+	if _, err := b.PutObject(ctx, "mp", "sub/doc.txt", meta, strings.NewReader(content), int64(len(content))); err != nil {
+		t.Fatalf("PutObject: %+v", err)
+	}
+
+	// Simulate an OpenList process restart by constructing a brand-new backend instance.
+	restarted := newBackend().(*s3Backend)
+
+	head, err := restarted.HeadObject(ctx, "mp", "sub/doc.txt")
+	if err != nil {
+		t.Fatalf("HeadObject after restart: %+v", err)
+	}
+	if head.ETag != wantETag || head.Metadata["X-Amz-Meta-Mtime"] != "1700001234.5" || head.Metadata["X-Amz-Meta-Tag"] != "sync-test" {
+		t.Fatalf("HeadObject = (ETag=%q, Meta=%#v), want ETag=%q", head.ETag, head.Metadata, wantETag)
+	}
+
+	gotObj, err := restarted.GetObject(ctx, "mp", "sub/doc.txt", nil)
+	if err != nil {
+		t.Fatalf("GetObject after restart: %+v", err)
+	}
+	defer gotObj.Contents.Close()
+	if gotObj.ETag != wantETag || gotObj.Metadata["X-Amz-Meta-Mtime"] != "1700001234.5" {
+		t.Fatalf("GetObject = (ETag=%q, Meta=%#v), want ETag=%q", gotObj.ETag, gotObj.Metadata, wantETag)
+	}
+
+	list, err := restarted.ListBucket(ctx, "mp", &gofakes3.Prefix{Prefix: "sub/", HasPrefix: true}, gofakes3.ListBucketPage{MaxKeys: 10})
+	if err != nil || len(list.Contents) != 1 || list.Contents[0].ETag != wantETag {
+		t.Fatalf("ListBucket = (%+v, %v), want 1 object with ETag %q", list, err, wantETag)
+	}
+
+	// Simulate external modification outside S3 (same size, different mtime).
+	diskPath := filepath.Join(localRoot, "sub", "doc.txt")
+	newTime := time.Now().Add(2 * time.Hour)
+	if err := os.WriteFile(diskPath, []byte("HELLO PERSISTENT S3 METADATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(diskPath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+
+	staleHead, err := restarted.HeadObject(ctx, "mp", "sub/doc.txt")
+	if err != nil {
+		t.Fatalf("HeadObject after external modify: %+v", err)
+	}
+	if staleHead.ETag != "" || staleHead.Metadata["X-Amz-Meta-Tag"] != "" {
+		t.Fatalf("expected stale metadata to be invalidated, got ETag=%q Meta=%#v", staleHead.ETag, staleHead.Metadata)
+	}
+}
+
+func TestS3MultipartETagPersistsAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupMultipartBackend(t)
+
+	meta := map[string]string{
+		"Content-Type":     "application/octet-stream",
+		"X-Amz-Meta-Mtime": "1700009999",
+	}
+	uploadID, err := b.CreateMultipartUpload(ctx, "mp", "mp/big.bin", meta)
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %+v", err)
+	}
+	e1, err := b.UploadPart(ctx, "mp", "mp/big.bin", uploadID, 1, 5, strings.NewReader("12345"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := b.UploadPart(ctx, "mp", "mp/big.bin", uploadID, 2, 5, strings.NewReader("67890"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, completeETag, err := b.CompleteMultipartUpload(ctx, "mp", "mp/big.bin", uploadID, &gofakes3.CompleteMultipartUploadRequest{
+		Parts: []gofakes3.CompletedPart{{PartNumber: 1, ETag: e1}, {PartNumber: 2, ETag: e2}},
+	})
+	if err != nil {
+		t.Fatalf("CompleteMultipartUpload: %+v", err)
+	}
+
+	restarted := newBackend().(*s3Backend)
+	head, err := restarted.HeadObject(ctx, "mp", "mp/big.bin")
+	if err != nil || head.ETag != completeETag || head.Metadata["X-Amz-Meta-Mtime"] != "1700009999" {
+		t.Fatalf("HeadObject = (%+v, %v), want ETag=%q", head, err, completeETag)
+	}
+	list, err := restarted.ListBucket(ctx, "mp", &gofakes3.Prefix{Prefix: "mp/", HasPrefix: true}, gofakes3.ListBucketPage{MaxKeys: 10})
+	if err != nil || len(list.Contents) != 1 || list.Contents[0].ETag != completeETag {
+		t.Fatalf("ListBucket = (%+v, %v), want ETag %q", list, err, completeETag)
+	}
+}
+
+func TestS3DeleteCleansMetaAndEmptyParentDirs(t *testing.T) {
+	ctx := context.Background()
+	b, localRoot := setupMultipartBackend(t)
+
+	prevClean := conf.Conf.S3.CleanEmptyDirs
+	conf.Conf.S3.CleanEmptyDirs = true
+	t.Cleanup(func() { conf.Conf.S3.CleanEmptyDirs = prevClean })
+
+	if _, err := b.PutObject(ctx, "mp", "a/b/c.txt", nil, strings.NewReader("x"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.PutObject(ctx, "mp", "a/keep.txt", nil, strings.NewReader("y"), 1); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := b.DeleteObject(ctx, "mp", "a/b/c.txt"); err != nil {
+		t.Fatalf("DeleteObject: %+v", err)
+	}
+	if _, err := os.Stat(filepath.Join(localRoot, "a", "b")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty parent dir a/b to be removed, stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(localRoot, "a", "keep.txt")); err != nil {
+		t.Fatalf("expected sibling file a/keep.txt to remain, err = %v", err)
+	}
+
+	if _, err := b.DeleteObject(ctx, "mp", "a/keep.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(localRoot, "a")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty parent dir a to be removed, stat err = %v", err)
+	}
+	if _, err := os.Stat(localRoot); err != nil {
+		t.Fatalf("bucket root must never be deleted, err = %v", err)
+	}
+
+	bucket, _ := getBucketByName("mp")
+	if _, err := db.GetS3ObjectMeta(bucket.Path + "/a/b/c.txt"); err == nil {
+		t.Fatal("expected deleted object metadata to be removed from DB")
+	}
+}
+
+func TestEmptyDirMarkerDisabledByDefault(t *testing.T) {
+	prev := conf.Conf.S3.EmptyDirMarker
+	t.Cleanup(func() { conf.Conf.S3.EmptyDirMarker = prev })
+
+	b := &s3Backend{listDir: func(context.Context, string) ([]model.Obj, error) { return nil, nil }}
+
+	conf.Conf.S3.EmptyDirMarker = false
+	got, err := b.listPage(context.Background(), "/bucket", "empty", "", false, gofakes3.ListBucketPage{MaxKeys: 10})
+	if err != nil || len(got.Contents) != 0 {
+		t.Fatalf("EmptyDirMarker=false got (%+v, %v), want 0 items", got, err)
+	}
+
+	conf.Conf.S3.EmptyDirMarker = true
+	got, err = b.listPage(context.Background(), "/bucket", "empty", "", false, gofakes3.ListBucketPage{MaxKeys: 10})
+	if err != nil || len(got.Contents) != 1 || got.Contents[0].Key != "empty/"+emptyObjectName {
+		t.Fatalf("EmptyDirMarker=true got (%+v, %v), want legacy marker", got, err)
+	}
+}
+
+func TestAnchorValidationWithGCIDHash(t *testing.T) {
+	objV1 := &model.Object{Name: "video.mp4", Size: 1000, HashInfo: utils.NewHashInfo(hash_extend.GCID, strings.Repeat("a", 40))}
+	objV2 := &model.Object{Name: "video.mp4", Size: 1000, HashInfo: utils.NewHashInfo(hash_extend.GCID, strings.Repeat("b", 40))}
+
+	rec := &model.S3ObjectMeta{
+		Path:       "/thunder/video.mp4",
+		ETag:       `"0123456789abcdef0123456789abcdef"`,
+		Size:       1000,
+		RemoteHash: extractRemoteHash(objV1),
+	}
+
+	if !isMetaValidForObj(rec, objV1) {
+		t.Fatal("expected record to match objV1")
+	}
+	if isMetaValidForObj(rec, objV2) {
+		t.Fatal("expected record to be invalidated when GCID changes even with identical size")
+	}
+	if got := fallbackETag(objV2); got != "" {
+		t.Fatalf("fallbackETag(GCID-only) = %q, want empty", got)
+	}
+	objWithMD5 := &model.Object{Name: "a.bin", Size: 10, HashInfo: utils.NewHashInfo(utils.MD5, "ABCDEF0123456789ABCDEF0123456789")}
+	if got := fallbackETag(objWithMD5); got != `"abcdef0123456789abcdef0123456789"` {
+		t.Fatalf("fallbackETag(MD5) = %q", got)
+	}
+}
+
+func TestS3DeleteCleanEmptyDirsPreservesHiddenDotfile(t *testing.T) {
+	ctx := context.Background()
+	prevClean := conf.Conf.S3.CleanEmptyDirs
+	conf.Conf.S3.CleanEmptyDirs = true
+	t.Cleanup(func() { conf.Conf.S3.CleanEmptyDirs = prevClean })
+
+	mount := "/" + sanitizeTestName(t.Name())
+	localRoot := mountLocalStorage(t, "Local", mount, false)
+	setS3Buckets(t, [][2]string{{"hidb", mount}})
+
+	b := newBackend().(*s3Backend)
+	if _, err := b.PutObject(ctx, "hidb", "sub/visible.txt", nil, strings.NewReader("hi"), 2); err != nil {
+		t.Fatalf("PutObject: %+v", err)
+	}
+	dotfilePath := filepath.Join(localRoot, "sub", ".keep")
+	if err := os.WriteFile(dotfilePath, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.DeleteObject(ctx, "hidb", "sub/visible.txt"); err != nil {
+		t.Fatalf("DeleteObject: %+v", err)
+	}
+	if got, err := os.ReadFile(dotfilePath); err != nil || string(got) != "keep" {
+		t.Fatalf("hidden dotfile .keep was lost after deleting visible sibling: got=(%q, %v)", got, err)
+	}
+}
+
+func TestS3PersistMetaSurvivesCacheRefreshWithTempPlaceholder(t *testing.T) {
+	ctx := context.Background()
+	mount, _ := mountHookStorage(t, "TestNamedCachedGCID", "", localDriverHooks{
+		config: func(c driver.Config) driver.Config { c.NoCache = false; return c },
+		get:    func(context.Context, *local.Local, string) (model.Obj, error) { return nil, errs.NotImplement },
+		list: func(ctx context.Context, d *local.Local, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
+			objs, err := d.List(ctx, dir, args)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]model.Obj, len(objs))
+			for i, o := range objs {
+				if o.IsDir() {
+					out[i] = o
+					continue
+				}
+				data, rerr := os.ReadFile(o.GetPath())
+				if rerr != nil {
+					return nil, rerr
+				}
+				out[i] = &model.Object{
+					ID: o.GetID(), Path: o.GetPath(), Name: o.GetName(),
+					Size: o.GetSize(), Modified: o.ModTime(),
+					HashInfo: utils.NewHashInfo(hash_extend.GCID, gcidHex(string(data))),
+				}
+			}
+			return out, nil
+		},
+	})
+	setS3Buckets(t, [][2]string{{"cacheb", mount}})
+
+	b := newBackend().(*s3Backend)
+	if _, err := b.ListBucket(ctx, "cacheb", nil, gofakes3.ListBucketPage{MaxKeys: 10}); err != nil {
+		t.Fatalf("warm ListBucket: %+v", err)
+	}
+	payload := "thunder-cached-content"
+	if _, err := b.PutObject(ctx, "cacheb", "doc.txt", map[string]string{
+		"X-Amz-Meta-Tag": "keep-after-refresh",
+	}, strings.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("PutObject: %+v", err)
+	}
+
+	storage, _, err := op.GetStorageAndActualPath(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := op.List(ctx, storage, "/", model.ListArgs{Refresh: true}); err != nil {
+		t.Fatalf("refresh op.List: %+v", err)
+	}
+	head, err := b.HeadObject(ctx, "cacheb", "doc.txt")
+	if err != nil || head.ETag != md5Quoted(payload) || head.Metadata["X-Amz-Meta-Tag"] != "keep-after-refresh" {
+		t.Fatalf("HeadObject after cache refresh = (%+v, %v), want ETag=%q", head, err, md5Quoted(payload))
+	}
+}
+
+func TestS3ListBucketPropagatesStorageError(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupHookBucket(t, "TestFailingReadDriver", "failb", localDriverHooks{
+		get: func(context.Context, *local.Local, string) (model.Obj, error) { return nil, os.ErrDeadlineExceeded },
+		list: func(context.Context, *local.Local, model.Obj, model.ListArgs) ([]model.Obj, error) {
+			return nil, os.ErrDeadlineExceeded
+		},
+	})
+	if res, err := b.ListBucket(ctx, "failb", nil, gofakes3.ListBucketPage{MaxKeys: 10}); err == nil {
+		t.Fatalf("expected ListBucket to propagate storage error, got nil err and list=%+v", res)
+	}
+}
+
