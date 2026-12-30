@@ -23,11 +23,11 @@ func S3(g *gin.RouterGroup) {
 		})
 		return
 	}
-	h, _ := s3.NewServerWithPathPrefix(context.Background(), path.Join(conf.URL.Path, "/s3"))
+	h, _ := s3.NewManagedServerWithPathPrefix(context.Background(), path.Join(conf.URL.Path, "/s3"))
 	g.Any("/*path", gin.WrapH(h))
 }
 
 func S3Server(g *gin.RouterGroup) {
-	h, _ := s3.NewServer(context.Background())
+	h, _ := s3.NewManagedServer(context.Background())
 	g.Any("/*path", gin.WrapH(h))
 }

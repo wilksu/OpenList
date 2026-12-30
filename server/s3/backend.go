@@ -16,6 +16,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
@@ -45,7 +46,9 @@ type s3Backend struct {
 	uploads       *sync.Map // map[gofakes3.UploadID]*multipartState
 	dirMu         sync.RWMutex
 	onMetaChanged func()
+	onReapUpload  func(bucket, object string, uploadID gofakes3.UploadID)
 	metaBackup    *s3MetaBackupManager
+	stopReaper    context.CancelFunc
 }
 
 // newBackend creates a new SimpleBucketBackend.
@@ -57,11 +60,13 @@ func newBackendWithContext(ctx context.Context) gofakes3.Backend {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	reaperCtx, cancelReaper := context.WithCancel(ctx)
 	b := &s3Backend{
-		uploads: new(sync.Map),
-		listDir: getDirEntries,
+		uploads:    new(sync.Map),
+		listDir:    getDirEntries,
+		stopReaper: cancelReaper,
 	}
-	b.startReaper(ctx)
+	b.startReaper(reaperCtx)
 	if conf.Conf != nil && conf.Conf.S3.MetaBackup.Enable && strings.TrimSpace(conf.Conf.S3.MetaBackup.Path) != "" {
 		mgr := newS3MetaBackupManager(conf.Conf.S3.MetaBackup)
 		b.metaBackup = mgr
@@ -69,6 +74,20 @@ func newBackendWithContext(ctx context.Context) gofakes3.Backend {
 		mgr.Start(ctx)
 	}
 	return b
+}
+
+// Shutdown stops background workers (multipart reaper and metadata backup
+// compaction/commit workers) gracefully before the database is closed.
+func (b *s3Backend) Shutdown(ctx context.Context) {
+	if b == nil {
+		return
+	}
+	if b.stopReaper != nil {
+		b.stopReaper()
+	}
+	if b.metaBackup != nil {
+		b.metaBackup.Shutdown(ctx)
+	}
 }
 
 // ListBuckets returns the buckets visible to the authenticated S3 credential.
@@ -149,6 +168,9 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 	}
 	node, err := fs.Get(withNearestMeta(ctx, fp), fp, &fs.GetArgs{})
 	if err != nil {
+		if errs.IsObjectNotFound(err) {
+			_ = db.DeleteS3ObjectMeta(fp)
+		}
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
 
@@ -193,6 +215,9 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 	metaCtx := withNearestMeta(ctx, fp)
 	node, err := fs.Get(metaCtx, fp, &fs.GetArgs{})
 	if err != nil {
+		if errs.IsObjectNotFound(err) {
+			_ = db.DeleteS3ObjectMeta(fp)
+		}
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
 
@@ -458,8 +483,7 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 	// we need to skip IsNotExist errors.
 	if _, err := fs.Get(metaCtx, fp, &fs.GetArgs{}); err != nil {
 		if errs.IsObjectNotFound(err) {
-			b.deleteObjectMeta(fp)
-			return nil
+			return b.deleteObjectMeta(ctx, fp)
 		}
 		return err
 	}
@@ -467,7 +491,9 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 	if err := fs.Remove(metaCtx, fp); err != nil && !errs.IsObjectNotFound(err) {
 		return err
 	}
-	b.deleteObjectMeta(fp)
+	if err := b.deleteObjectMeta(ctx, fp); err != nil {
+		return err
+	}
 	if conf.Conf != nil && conf.Conf.S3.CleanEmptyDirs {
 		b.cleanEmptyParentDirs(metaCtx, bucketPath, fp)
 	}

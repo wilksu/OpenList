@@ -419,3 +419,75 @@ func TestHTTPMultipartGCIDRejectionAndDBErrorRetry(t *testing.T) {
 		t.Fatalf("HTTP retry CompleteMultipartUpload after DB recovery = (%d, %s), want 200", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHTTPMultipartReaperSyncsWithGoFakeS3Uploader(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resetS3AuthSettings(t)
+	setupMultipartBackend(t)
+
+	h, b, err := newServerWithPathPrefix(ctx, "")
+	if err != nil {
+		t.Fatalf("newServerWithPathPrefix: %v", err)
+	}
+
+	initRec := doHTTP(h, http.MethodPost, "/mp/reap.bin?uploads", "", nil)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("CreateMultipartUpload = (%d, %s)", initRec.Code, initRec.Body.String())
+	}
+	var initOut struct {
+		UploadID string `xml:"UploadId"`
+	}
+	if err := xml.Unmarshal(initRec.Body.Bytes(), &initOut); err != nil || initOut.UploadID == "" {
+		t.Fatalf("parse UploadId from %s: %v", initRec.Body.String(), err)
+	}
+
+	if partRec := doHTTP(h, http.MethodPut, "/mp/reap.bin?partNumber=1&uploadId="+initOut.UploadID, "part-one", nil); partRec.Code != http.StatusOK {
+		t.Fatalf("UploadPart = (%d, %s)", partRec.Code, partRec.Body.String())
+	}
+
+	listUploads := func() int {
+		t.Helper()
+		rec := doHTTP(h, http.MethodGet, "/mp?uploads", "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ListMultipartUploads = (%d, %s)", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Uploads []struct {
+				UploadID string `xml:"UploadId"`
+			} `xml:"Upload"`
+		}
+		if err := xml.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal ListMultipartUploads: %v", err)
+		}
+		return len(out.Uploads)
+	}
+
+	if cnt := listUploads(); cnt != 1 {
+		t.Fatalf("ListMultipartUploads before reap = %d, want 1", cnt)
+	}
+	if partsRec := doHTTP(h, http.MethodGet, "/mp/reap.bin?uploadId="+initOut.UploadID, "", nil); partsRec.Code != http.StatusOK || !strings.Contains(partsRec.Body.String(), "<PartNumber>1</PartNumber>") {
+		t.Fatalf("ListParts before reap = (%d, %s), want 200 with part 1", partsRec.Code, partsRec.Body.String())
+	}
+
+	val, ok := b.uploads.Load(gofakes3.UploadID(initOut.UploadID))
+	if !ok {
+		t.Fatalf("expected upload %s in backend map", initOut.UploadID)
+	}
+	state := val.(*multipartState)
+	state.mu.Lock()
+	state.lastActivity = state.lastActivity.Add(-2 * defaultMultipartTTL)
+	state.mu.Unlock()
+
+	b.reapExpired(state.lastActivity.Add(2*defaultMultipartTTL), defaultMultipartTTL)
+
+	if cnt := listUploads(); cnt != 0 {
+		t.Fatalf("ListMultipartUploads after reap = %d, want 0", cnt)
+	}
+	if partsRec := doHTTP(h, http.MethodGet, "/mp/reap.bin?uploadId="+initOut.UploadID, "", nil); partsRec.Code != http.StatusNotFound || !strings.Contains(partsRec.Body.String(), "<Code>NoSuchUpload</Code>") {
+		t.Fatalf("ListParts after reap = (%d, %s), want 404 NoSuchUpload", partsRec.Code, partsRec.Body.String())
+	}
+	if putPartRec := doHTTP(h, http.MethodPut, "/mp/reap.bin?partNumber=2&uploadId="+initOut.UploadID, "part-two", nil); putPartRec.Code != http.StatusNotFound || !strings.Contains(putPartRec.Body.String(), "<Code>NoSuchUpload</Code>") {
+		t.Fatalf("UploadPart after reap = (%d, %s), want 404 NoSuchUpload", putPartRec.Code, putPartRec.Body.String())
+	}
+}

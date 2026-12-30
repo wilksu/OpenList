@@ -10,7 +10,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 )
@@ -28,13 +27,6 @@ func redirectHandler(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusFound)
 			return
 		}
-		if u, ok := directUploadURL(r); ok {
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			w.Header().Set("Location", u)
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusTemporaryRedirect)
-			return
-		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -45,25 +37,6 @@ func hasConditionalReadHeader(h http.Header) bool {
 		hasHeader(h, "If-Modified-Since") ||
 		hasHeader(h, "If-Unmodified-Since") ||
 		hasHeader(h, "If-Range")
-}
-
-func hasConditionalOrIntegrityWriteHeader(h http.Header) bool {
-	return hasHeader(h, "If-Match") ||
-		hasHeader(h, "If-None-Match") ||
-		hasHeader(h, "If-Unmodified-Since") ||
-		hasHeader(h, "Content-MD5") ||
-		hasHeader(h, "X-Amz-Meta-Gcid")
-}
-
-func isStreamingChunkedUpload(h http.Header) bool {
-	sha := strings.ToUpper(strings.TrimSpace(h.Get("X-Amz-Content-Sha256")))
-	if strings.HasPrefix(sha, "STREAMING-") {
-		return true
-	}
-	if hasHeader(h, "X-Amz-Decoded-Content-Length") {
-		return true
-	}
-	return strings.Contains(strings.ToLower(h.Get("Content-Encoding")), "aws-chunked")
 }
 
 func directObjectURL(r *http.Request) (string, bool) {
@@ -105,62 +78,6 @@ func directObjectURL(r *http.Request) (string, bool) {
 	return link.URL, true
 }
 
-func directUploadURL(r *http.Request) (string, bool) {
-	if r.Method != http.MethodPut || r.ContentLength < 0 || hasNonObjectQuery(r) || hasConditionalOrIntegrityWriteHeader(r.Header) {
-		return "", false
-	}
-	if hasHeader(r.Header, "X-Amz-Copy-Source") || isStreamingChunkedUpload(r.Header) {
-		return "", false
-	}
-	bucketName, objectName, ok := parseObjectPath(r.URL.Path)
-	if !ok || strings.HasSuffix(objectName, "/") {
-		return "", false
-	}
-	if key := s3AccessKeyFromContext(r.Context()); key != nil && (key.ReadOnly || !allowsBucket(key, bucketName)) {
-		return "", false
-	}
-	bucket, err := getBucketByName(bucketName)
-	if err != nil {
-		return "", false
-	}
-	reqPath, err := resolveBucketObjectPath(bucket.Path, objectName)
-	if err != nil {
-		return "", false
-	}
-	storage, dstDirActualPath, err := op.GetStorageAndActualPath(path.Dir(reqPath))
-	if err != nil || storage.Config().NoUpload {
-		return "", false
-	}
-	info, err := op.GetDirectUploadInfo(r.Context(), "HttpDirect", storage, dstDirActualPath, path.Base(reqPath), r.ContentLength, true)
-	if err != nil {
-		return "", false
-	}
-	httpInfo, ok := asHTTPDirectUploadInfo(info)
-	if !ok {
-		return "", false
-	}
-	method := httpInfo.Method
-	if method == "" {
-		method = http.MethodPut
-	}
-	if !strings.EqualFold(method, http.MethodPut) || httpInfo.UploadURL == "" ||
-		httpInfo.ChunkSize > 0 || len(httpInfo.Headers) > 0 {
-		return "", false
-	}
-	return httpInfo.UploadURL, true
-}
-
-func asHTTPDirectUploadInfo(info any) (*model.HttpDirectUploadInfo, bool) {
-	switch v := info.(type) {
-	case *model.HttpDirectUploadInfo:
-		return v, v != nil
-	case model.HttpDirectUploadInfo:
-		return &v, true
-	default:
-		return nil, false
-	}
-}
-
 func parseObjectPath(rawPath string) (bucket, object string, ok bool) {
 	parts := strings.SplitN(strings.TrimPrefix(rawPath, "/"), "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
@@ -170,14 +87,17 @@ func parseObjectPath(rawPath string) (bucket, object string, ok bool) {
 }
 
 // hasNonObjectQuery reports whether the request carries a query parameter that
-// makes gofakes3 route it to a sub-resource handler instead of plain object
-// download (see gofakes3 routing.go). Only those keys force server-side
-// handling; every other query parameter (response-content-disposition,
-// response-content-type, etc.) is irrelevant to route selection and must not
-// block a direct redirect.
+// requires server-side handling instead of a plain direct-link redirect: either
+// gofakes3 sub-resource routing keys (see gofakes3 routing.go) or GetObject
+// response-* header overrides (which gofakes3 applies on the proxied response).
 func hasNonObjectQuery(r *http.Request) bool {
 	query := r.URL.Query()
-	for _, key := range []string{"uploadId", "uploads", "versioning", "versions", "location"} {
+	for _, key := range []string{
+		"uploadId", "uploads", "versioning", "versions", "location",
+		"response-content-type", "response-content-language",
+		"response-expires", "response-cache-control",
+		"response-content-disposition", "response-content-encoding",
+	} {
 		if _, ok := query[key]; ok {
 			return true
 		}

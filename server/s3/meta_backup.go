@@ -12,8 +12,10 @@ import (
 	"io"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -31,15 +33,23 @@ import (
 )
 
 const (
-	s3MetaSnapshotSchemaVersion  = 1
-	defaultMetaBackupDebounceSec = 60
-	defaultMetaBackupMaxInterval = 600
-	defaultMetaBackupSyncTimeout = 2 * time.Minute
+	s3MetaSnapshotSchemaVersion    = 1
+	defaultMetaBackupDebounceSec   = 60
+	defaultMetaBackupMaxInterval   = 600
+	defaultMetaBackupCompactDeltas = 32
+	defaultMetaBackupSyncTimeout   = 2 * time.Minute
 )
 
 var (
 	maxS3MetaSnapshotCompressed   int64 = 32 * 1024 * 1024
 	maxS3MetaSnapshotUncompressed int64 = 128 * 1024 * 1024
+
+	defaultMetaBackupRetryInterval   = 30 * time.Second
+	defaultMetaBackupRestoreTimeout  = 30 * time.Second
+	defaultMetaBackupRestoreAttempts = 3
+	defaultMetaBackupRestoreBackoff  = 5 * time.Second
+
+	errMetaBackupRestorePending = errors.New("s3 meta backup: initial auto-restore not yet completed")
 )
 
 type s3MetaSnapshotRecord struct {
@@ -62,174 +72,232 @@ type s3MetaSnapshot struct {
 	Records       []s3MetaSnapshotRecord `json:"records"`
 }
 
-// MarshalS3MetaSnapshot encodes S3ObjectMeta rows into a gzipped JSON snapshot
-// with an internal SHA-256 digest over the sorted records, plus the compressed
-// file's SHA-256 and Thunder GCID for end-to-end cloud upload verification.
-func MarshalS3MetaSnapshot(records []model.S3ObjectMeta, revision uint64) (gzBytes []byte, recordsSHA256, fileSHA256, fileGCID string, err error) {
-	items := make([]s3MetaSnapshotRecord, len(records))
-	for i, r := range records {
-		items[i] = s3MetaSnapshotRecord{
-			Path:          r.Path,
-			ETag:          r.ETag,
-			MD5:           r.MD5,
-			MetadataJSON:  r.MetadataJSON,
-			Size:          r.Size,
-			RemoteHash:    r.RemoteHash,
-			RemoteModTime: r.RemoteModTime,
-			UpdatedAt:     r.UpdatedAt.UTC(),
-		}
-	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].Path < items[j].Path
-	})
+type s3MetaDeltaOpType string
 
-	recordsJSON, err := json.Marshal(items)
-	if err != nil {
-		return nil, "", "", "", errors.Wrap(err, "marshal s3 meta records")
-	}
-	recSum := sha256.Sum256(recordsJSON)
-	recordsSHA256 = hex.EncodeToString(recSum[:])
-
-	snap := s3MetaSnapshot{
-		SchemaVersion: s3MetaSnapshotSchemaVersion,
-		Revision:      revision,
-		GeneratedAt:   time.Now().UTC(),
-		RecordCount:   len(items),
-		RecordsSHA256: recordsSHA256,
-		Records:       items,
-	}
-	snapJSON, err := json.Marshal(&snap)
-	if err != nil {
-		return nil, "", "", "", errors.Wrap(err, "marshal s3 meta snapshot")
-	}
-	if int64(len(snapJSON)) > maxS3MetaSnapshotUncompressed {
-		return nil, "", "", "", fmt.Errorf("s3 meta snapshot uncompressed size %d exceeds limit %d", len(snapJSON), maxS3MetaSnapshotUncompressed)
-	}
-
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	if _, err := gw.Write(snapJSON); err != nil {
-		_ = gw.Close()
-		return nil, "", "", "", errors.Wrap(err, "gzip s3 meta snapshot")
-	}
-	if err := gw.Close(); err != nil {
-		return nil, "", "", "", errors.Wrap(err, "close gzip s3 meta snapshot")
-	}
-
-	gzBytes = buf.Bytes()
-	if int64(len(gzBytes)) > maxS3MetaSnapshotCompressed {
-		return nil, "", "", "", fmt.Errorf("s3 meta snapshot compressed size %d exceeds limit %d", len(gzBytes), maxS3MetaSnapshotCompressed)
-	}
-	fileSum := sha256.Sum256(gzBytes)
-	fileSHA256 = hex.EncodeToString(fileSum[:])
-	fileGCID = computeGCID(gzBytes)
-	return gzBytes, recordsSHA256, fileSHA256, fileGCID, nil
-}
-
-// UnmarshalAndVerifyS3MetaSnapshot decompresses, decodes, and verifies the
-// internal SHA-256 integrity of an S3 metadata snapshot.
-func UnmarshalAndVerifyS3MetaSnapshot(gzBytes []byte) (*s3MetaSnapshot, []model.S3ObjectMeta, error) {
-	gr, err := gzip.NewReader(bytes.NewReader(gzBytes))
-	if err != nil {
-		return nil, nil, errors.Wrap(err, "open gzip s3 meta snapshot")
-	}
-	defer gr.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(gr, maxS3MetaSnapshotUncompressed+1))
-	if err != nil {
-		return nil, nil, errors.Wrap(err, "read gzip s3 meta snapshot")
-	}
-	if int64(len(raw)) > maxS3MetaSnapshotUncompressed {
-		return nil, nil, fmt.Errorf("s3 meta snapshot exceeds max uncompressed size (%d bytes)", maxS3MetaSnapshotUncompressed)
-	}
-
-	var snap s3MetaSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return nil, nil, errors.Wrap(err, "decode s3 meta snapshot")
-	}
-	if snap.SchemaVersion != s3MetaSnapshotSchemaVersion {
-		return nil, nil, fmt.Errorf("unsupported s3 meta snapshot schema version: %d", snap.SchemaVersion)
-	}
-	if snap.RecordCount != len(snap.Records) {
-		return nil, nil, fmt.Errorf("s3 meta snapshot record count mismatch: header=%d actual=%d", snap.RecordCount, len(snap.Records))
-	}
-
-	recordsJSON, err := json.Marshal(snap.Records)
-	if err != nil {
-		return nil, nil, errors.Wrap(err, "re-marshal s3 meta records for verification")
-	}
-	recSum := sha256.Sum256(recordsJSON)
-	gotSHA256 := hex.EncodeToString(recSum[:])
-	if !strings.EqualFold(gotSHA256, strings.TrimSpace(snap.RecordsSHA256)) {
-		return nil, nil, fmt.Errorf("s3 meta snapshot checksum mismatch: got %s want %s", gotSHA256, snap.RecordsSHA256)
-	}
-
-	out := make([]model.S3ObjectMeta, len(snap.Records))
-	for i, r := range snap.Records {
-		out[i] = model.S3ObjectMeta{
-			Path:          r.Path,
-			PathHash:      model.HashS3ObjectPath(r.Path),
-			ETag:          r.ETag,
-			MD5:           r.MD5,
-			MetadataJSON:  r.MetadataJSON,
-			Size:          r.Size,
-			RemoteHash:    r.RemoteHash,
-			RemoteModTime: r.RemoteModTime,
-			UpdatedAt:     r.UpdatedAt,
-		}
-	}
-	return &snap, out, nil
-}
-
-func computeGCID(data []byte) string {
-	h := hash_extend.NewGcid(int64(len(data)))
-	_, _ = h.Write(data)
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-var (
-	defaultMetaBackupRetryInterval   = 30 * time.Second
-	defaultMetaBackupRestoreTimeout  = 30 * time.Second
-	defaultMetaBackupRestoreAttempts = 3
-	defaultMetaBackupRestoreBackoff  = 5 * time.Second
+const (
+	s3MetaOpPut    s3MetaDeltaOpType = "put"
+	s3MetaOpDelete s3MetaDeltaOpType = "delete"
 )
 
-var errMetaBackupRestorePending = errors.New("s3 meta backup: initial auto-restore not yet completed")
+type s3MetaDeltaOp struct {
+	Op     s3MetaDeltaOpType     `json:"op"`
+	Path   string                `json:"path"`
+	Record *s3MetaSnapshotRecord `json:"record,omitempty"`
+}
 
-// s3MetaBackupManager manages debounced async backups of s3_object_meta to a
-// configured OpenList path (typically on Thunder outside S3 buckets) and
-// verified disaster-recovery restores.
+type s3MetaDeltaSegment struct {
+	SchemaVersion int             `json:"schema_version"`
+	Seq           uint64          `json:"seq"`
+	GeneratedAt   time.Time       `json:"generated_at"`
+	OpCount       int             `json:"op_count"`
+	OpsSHA256     string          `json:"ops_sha256"`
+	Ops           []s3MetaDeltaOp `json:"ops"`
+}
+
+type deltaCommitReq struct {
+	op   s3MetaDeltaOp
+	done chan error
+}
+
+type sealedDeltaBatch struct {
+	seq  uint64
+	reqs []*deltaCommitReq
+}
+
+type storeSeqEntry struct {
+	name string
+	seq  uint64
+}
+
+// s3MetaBackupManager implements an immutable Snapshot + Delta Log persistence
+// engine for s3_object_meta with synchronous Leader-Follower Group Commit and
+// threshold/periodic background compaction.
 type s3MetaBackupManager struct {
-	cfg conf.S3MetaBackup
+	cfg            conf.S3MetaBackup
+	bucketWarnOnce sync.Once
 
-	syncMu   sync.Mutex   // serializes SyncNow and RestoreFromCloud
-	metaOpMu sync.RWMutex // RLock for concurrent meta DB writes/deletes; Lock only during final restore merge+flag flip
+	ioMu  sync.Mutex // serializes cloud SyncNow compaction vs restoreAndMerge
+	seqMu sync.Mutex // serializes one-time ensureSeq directory scan
+	mu    sync.Mutex // pure leaf lock (never held across cloud I/O)
 
-	mu                      sync.Mutex
+	seq                     uint64
+	seqReady                bool
+	lastCompactedSeq        uint64
 	revision                uint64
 	restorePending          bool
-	deletedDuringRestore    map[string]struct{}
+	touchedPaths            map[string]struct{}
+	localDeltaSeqs          map[uint64]struct{}
+	pendingDeletes          map[string]struct{}
+	uncompactedSeqs         map[uint64]struct{}
 	lastSyncedRecordsSHA256 string
-	lastSyncedFileSHA256    string
-	lastSyncedGCID          string
-	lastSyncedRevision      uint64
+	commitInFlight          bool
+	commitDoneCh            chan struct{}
+	readyBatches            []sealedDeltaBatch
+	pendingCommits          []*deltaCommitReq
 
-	dirtyCh  chan struct{}
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	doneCh   chan struct{}
+	started   atomic.Bool
+	dirtyCh   chan struct{}
+	compactCh chan struct{}
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	doneCh    chan struct{}
 }
 
-func (m *s3MetaBackupManager) RLockMetaOp() {
-	if m != nil {
-		m.metaOpMu.RLock()
+func sha256Hex(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+
+func sha256JSON(v any) (string, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return sha256Hex(raw), nil
+}
+
+func signalCh(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }
 
-func (m *s3MetaBackupManager) RUnlockMetaOp() {
-	if m != nil {
-		m.metaOpMu.RUnlock()
+func addSet[K comparable](s *map[K]struct{}, k K) {
+	if *s == nil {
+		*s = map[K]struct{}{}
 	}
+	(*s)[k] = struct{}{}
+}
+
+func modelToRecord(r model.S3ObjectMeta) s3MetaSnapshotRecord {
+	return s3MetaSnapshotRecord{Path: r.Path, ETag: r.ETag, MD5: r.MD5, MetadataJSON: r.MetadataJSON, Size: r.Size, RemoteHash: r.RemoteHash, RemoteModTime: r.RemoteModTime, UpdatedAt: r.UpdatedAt.UTC()}
+}
+
+func recordToModel(r s3MetaSnapshotRecord) model.S3ObjectMeta {
+	return model.S3ObjectMeta{Path: r.Path, PathHash: model.HashS3ObjectPath(r.Path), ETag: r.ETag, MD5: r.MD5, MetadataJSON: r.MetadataJSON, Size: r.Size, RemoteHash: r.RemoteHash, RemoteModTime: r.RemoteModTime, UpdatedAt: r.UpdatedAt.UTC()}
+}
+
+func encodeMetaGzip(outer any) (gzBytes []byte, fileSHA256, fileGCID string, err error) {
+	raw, err := json.Marshal(outer)
+	if err != nil || int64(len(raw)) > maxS3MetaSnapshotUncompressed {
+		return nil, "", "", fmt.Errorf("s3 meta: marshal or uncompressed size limit exceeded: %v", err)
+	}
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err = gw.Write(raw); err != nil {
+		return nil, "", "", err
+	}
+	if err = gw.Close(); err != nil {
+		return nil, "", "", err
+	}
+	gzBytes = buf.Bytes()
+	if int64(len(gzBytes)) > maxS3MetaSnapshotCompressed {
+		return nil, "", "", fmt.Errorf("s3 meta: compressed size %d exceeds %d", len(gzBytes), maxS3MetaSnapshotCompressed)
+	}
+	gh := hash_extend.NewGcid(int64(len(gzBytes)))
+	_, _ = gh.Write(gzBytes)
+	return gzBytes, sha256Hex(gzBytes), hex.EncodeToString(gh.Sum(nil)), nil
+}
+
+func decodeMetaGzip(gzBytes []byte, dst any) error {
+	if int64(len(gzBytes)) > maxS3MetaSnapshotCompressed {
+		return fmt.Errorf("s3 meta: compressed size %d exceeds %d", len(gzBytes), maxS3MetaSnapshotCompressed)
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzBytes))
+	if err != nil {
+		return err
+	}
+	defer gr.Close()
+	raw, err := io.ReadAll(io.LimitReader(gr, maxS3MetaSnapshotUncompressed+1))
+	if err != nil || int64(len(raw)) > maxS3MetaSnapshotUncompressed {
+		return fmt.Errorf("s3 meta: gunzip or uncompressed size limit exceeded: %v", err)
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+// MarshalS3MetaSnapshot encodes S3ObjectMeta rows into a verified gzipped snapshot.
+func MarshalS3MetaSnapshot(records []model.S3ObjectMeta, revision uint64) (gzBytes []byte, recordsSHA256, fileSHA256, fileGCID string, err error) {
+	recs := make([]s3MetaSnapshotRecord, len(records))
+	for i, r := range records {
+		recs[i] = modelToRecord(r)
+	}
+	sort.Slice(recs, func(i, j int) bool { return recs[i].Path < recs[j].Path })
+	if recordsSHA256, err = sha256JSON(recs); err != nil {
+		return nil, "", "", "", err
+	}
+	gzBytes, fileSHA256, fileGCID, err = encodeMetaGzip(s3MetaSnapshot{SchemaVersion: s3MetaSnapshotSchemaVersion, Revision: revision, GeneratedAt: time.Now().UTC(), RecordCount: len(recs), RecordsSHA256: recordsSHA256, Records: recs})
+	return gzBytes, recordsSHA256, fileSHA256, fileGCID, err
+}
+
+// UnmarshalAndVerifyS3MetaSnapshot decodes and verifies an S3 metadata snapshot.
+func UnmarshalAndVerifyS3MetaSnapshot(gzBytes []byte) (*s3MetaSnapshot, []model.S3ObjectMeta, error) {
+	var snap s3MetaSnapshot
+	if err := decodeMetaGzip(gzBytes, &snap); err != nil {
+		return nil, nil, err
+	}
+	if snap.Records == nil {
+		snap.Records = []s3MetaSnapshotRecord{}
+	}
+	gotSHA, err := sha256JSON(snap.Records)
+	if err != nil || snap.SchemaVersion != s3MetaSnapshotSchemaVersion || snap.RecordCount != len(snap.Records) || gotSHA != snap.RecordsSHA256 {
+		return nil, nil, errors.New("s3 meta: invalid or corrupted snapshot")
+	}
+	models := make([]model.S3ObjectMeta, len(snap.Records))
+	for i, r := range snap.Records {
+		models[i] = recordToModel(r)
+	}
+	return &snap, models, nil
+}
+
+// MarshalS3MetaDelta normalizes Record.UpdatedAt to UTC, computes OpsSHA256 over
+// JSON-marshaled ops, wraps in s3MetaDeltaSegment{SchemaVersion:1, Seq, ...},
+// and delegates to encodeMetaGzip.
+func MarshalS3MetaDelta(ops []s3MetaDeltaOp, seq uint64) (gzBytes []byte, opsSHA256, fileSHA256, fileGCID string, err error) {
+	norm := make([]s3MetaDeltaOp, len(ops))
+	for i, o := range ops {
+		norm[i] = o
+		if o.Record != nil {
+			rc := *o.Record
+			rc.UpdatedAt = rc.UpdatedAt.UTC()
+			norm[i].Record = &rc
+		}
+	}
+	if opsSHA256, err = sha256JSON(norm); err != nil {
+		return nil, "", "", "", err
+	}
+	gzBytes, fileSHA256, fileGCID, err = encodeMetaGzip(s3MetaDeltaSegment{SchemaVersion: s3MetaSnapshotSchemaVersion, Seq: seq, GeneratedAt: time.Now().UTC(), OpCount: len(norm), OpsSHA256: opsSHA256, Ops: norm})
+	return gzBytes, opsSHA256, fileSHA256, fileGCID, err
+}
+
+// UnmarshalAndVerifyS3MetaDelta decodes via decodeMetaGzip, validates
+// SchemaVersion == 1, OpCount == len(Ops), OpsSHA256 match, non-empty Path,
+// and non-nil matching Record on s3MetaOpPut.
+func UnmarshalAndVerifyS3MetaDelta(gzBytes []byte) (*s3MetaDeltaSegment, error) {
+	var seg s3MetaDeltaSegment
+	if err := decodeMetaGzip(gzBytes, &seg); err != nil {
+		return nil, err
+	}
+	if seg.Ops == nil {
+		seg.Ops = []s3MetaDeltaOp{}
+	}
+	for _, o := range seg.Ops {
+		if o.Path == "" || (o.Op != s3MetaOpDelete && (o.Op != s3MetaOpPut || o.Record == nil || o.Record.Path != o.Path)) {
+			return nil, errors.New("s3 meta: invalid delta op")
+		}
+	}
+	if gotSHA, err := sha256JSON(seg.Ops); err != nil || seg.SchemaVersion != s3MetaSnapshotSchemaVersion || seg.OpCount != len(seg.Ops) || gotSHA != seg.OpsSHA256 {
+		return nil, errors.New("s3 meta: invalid or corrupted delta")
+	}
+	return &seg, nil
+}
+
+func snapshotFilename(seq uint64) string { return fmt.Sprintf("snapshot-%020d.json.gz", seq) }
+func deltaFilename(seq uint64) string    { return fmt.Sprintf("delta-%020d.json.gz", seq) }
+
+func parseSeqFilename(name, prefix, suffix string) (uint64, bool) {
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(name[len(prefix):len(name)-len(suffix)], 10, 64)
+	return v, err == nil && v > 0
 }
 
 func newS3MetaBackupManager(cfg conf.S3MetaBackup) *s3MetaBackupManager {
@@ -239,216 +307,186 @@ func newS3MetaBackupManager(cfg conf.S3MetaBackup) *s3MetaBackupManager {
 	if cfg.MaxIntervalSec <= 0 {
 		cfg.MaxIntervalSec = defaultMetaBackupMaxInterval
 	}
-	if cfg.MaxIntervalSec < cfg.DebounceSeconds {
-		cfg.MaxIntervalSec = cfg.DebounceSeconds
+	if cfg.CompactDeltas <= 0 {
+		cfg.CompactDeltas = defaultMetaBackupCompactDeltas
 	}
 	return &s3MetaBackupManager{
-		cfg:     cfg,
-		dirtyCh: make(chan struct{}, 1),
-		stopCh:  make(chan struct{}),
-		doneCh:  make(chan struct{}),
+		cfg: cfg, touchedPaths: map[string]struct{}{}, localDeltaSeqs: map[uint64]struct{}{},
+		pendingDeletes: map[string]struct{}{}, uncompactedSeqs: map[uint64]struct{}{},
+		dirtyCh: make(chan struct{}, 1), compactCh: make(chan struct{}, 1),
+		stopCh: make(chan struct{}), doneCh: make(chan struct{}),
 	}
 }
 
 func (m *s3MetaBackupManager) isRestorePending() bool {
 	m.mu.Lock()
-	pending := m.restorePending
-	m.mu.Unlock()
-	return pending
+	defer m.mu.Unlock()
+	return m.restorePending
+}
+
+func (m *s3MetaBackupManager) clearRestoreLocked() {
+	m.restorePending, m.touchedPaths, m.localDeltaSeqs = false, nil, nil
 }
 
 func (m *s3MetaBackupManager) setRestorePending(pending bool) {
 	m.mu.Lock()
-	m.restorePending = pending
 	if !pending {
-		m.deletedDuringRestore = nil
+		m.clearRestoreLocked()
+	} else {
+		m.restorePending = true
 	}
 	m.mu.Unlock()
 }
 
-// RecordDeletedPath tracks paths deleted while startup auto-restore is still
-// in progress so those paths are not resurrected when the downloaded snapshot
-// is merged into the local metadata table.
-func (m *s3MetaBackupManager) RecordDeletedPath(fp string) {
-	if m == nil || fp == "" {
-		return
+func (m *s3MetaBackupManager) resolveStoreDir() (string, error) {
+	raw := strings.TrimSpace(m.cfg.Path)
+	clean := utils.FixAndCleanPath(raw)
+	if raw == "" || raw == "." || raw == "/" || strings.HasSuffix(raw, "/") || clean == "/" {
+		return "", errors.New("s3 meta backup: invalid backup path")
 	}
-	m.mu.Lock()
-	if m.restorePending {
-		if m.deletedDuringRestore == nil {
-			m.deletedDuringRestore = make(map[string]struct{})
+	m.bucketWarnOnce.Do(func() {
+		if buckets, err := getAndParseBuckets(); err == nil {
+			for _, b := range buckets {
+				if utils.IsSubPath(b.Path, clean) {
+					log.Warnf("s3 meta backup: path %s is inside S3 bucket %s", clean, b.Name)
+					break
+				}
+			}
 		}
-		m.deletedDuringRestore[fp] = struct{}{}
+	})
+	for _, ext := range []string{".json.gz", ".gz", ".json"} {
+		if strings.HasSuffix(strings.ToLower(clean), ext) {
+			return clean[:len(clean)-len(ext)] + ".d", nil
+		}
 	}
-	m.mu.Unlock()
+	return clean, nil
 }
 
-// ClearDeletedPath removes a path from the in-flight restore delete set when
-// the path is subsequently overwritten before auto-restore finishes.
-func (m *s3MetaBackupManager) ClearDeletedPath(fp string) {
-	if m == nil || fp == "" {
+func (m *s3MetaBackupManager) Start(ctx context.Context) {
+	if !m.started.CompareAndSwap(false, true) {
 		return
 	}
-	m.mu.Lock()
-	if m.deletedDuringRestore != nil {
-		delete(m.deletedDuringRestore, fp)
-	}
-	m.mu.Unlock()
-}
-
-// Start determines synchronously whether startup auto-restore is required
-// (local s3_object_meta is empty at startup) and launches the background
-// restore + debounced sync worker. Once startup determines restore is needed,
-// that decision persists across all retries until cloud merge succeeds or the
-// cloud snapshot is confirmed absent.
-func (m *s3MetaBackupManager) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if m.cfg.AutoRestore {
-		count, err := db.CountS3ObjectMeta()
-		if err != nil || count == 0 {
+		if n, err := db.CountS3ObjectMeta(); err != nil || n == 0 {
 			m.setRestorePending(true)
-		} else {
-			m.setRestorePending(false)
 		}
 	}
 	go m.run(ctx)
 }
 
 func (m *s3MetaBackupManager) Stop() {
-	m.stopOnce.Do(func() {
-		close(m.stopCh)
-	})
+	m.stopOnce.Do(func() { close(m.stopCh) })
+}
+
+// Shutdown drains in-flight Group Commit batches, performs a best-effort final
+// compaction if uncompacted deltas remain, and stops the background worker.
+func (m *s3MetaBackupManager) Shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+waitCommits:
+	for {
+		m.mu.Lock()
+		inFlight, ch := m.commitInFlight, m.commitDoneCh
+		m.mu.Unlock()
+		if !inFlight || ch == nil {
+			break
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			break waitCommits
+		}
+	}
+	m.mu.Lock()
+	shouldSync := !m.restorePending && len(m.uncompactedSeqs) > 0
+	m.mu.Unlock()
+	if shouldSync {
+		_ = m.SyncNow(ctx)
+	}
+	m.Stop()
+	if m.started.Load() {
+		select {
+		case <-m.doneCh:
+		case <-ctx.Done():
+		}
+	}
 }
 
 func (m *s3MetaBackupManager) NotifyChanged() {
 	m.mu.Lock()
 	m.revision++
 	m.mu.Unlock()
-	select {
-	case m.dirtyCh <- struct{}{}:
-	default:
-	}
+	signalCh(m.dirtyCh)
 }
 
 func (m *s3MetaBackupManager) run(ctx context.Context) {
 	defer close(m.doneCh)
 	if m.cfg.AutoRestore && m.isRestorePending() {
-		m.runAutoRestore(ctx)
-	}
-	m.loop(ctx)
-}
-
-func (m *s3MetaBackupManager) runAutoRestore(ctx context.Context) {
-	// Wait for bootstrap.LoadStorages() to finish mounting storages so remote
-	// drivers (such as Thunder) are available before attempting auto-restore.
-	select {
-	case <-conf.StoragesLoadSignal():
-	case <-ctx.Done():
-		return
-	case <-m.stopCh:
-		return
-	}
-
-	for attempt := 1; attempt <= defaultMetaBackupRestoreAttempts; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, defaultMetaBackupRestoreTimeout)
-		n, restored, err := m.restoreAndMerge(attemptCtx)
-		cancel()
-		if err == nil {
-			if restored {
-				log.Infof("s3 meta backup: auto-restored %d metadata records from %s", n, m.cfg.Path)
-			}
+		select {
+		case <-conf.StoragesLoadSignal():
+		case <-ctx.Done():
+			return
+		case <-m.stopCh:
 			return
 		}
-		log.Warnf("s3 meta backup: auto-restore attempt %d/%d failed: %v", attempt, defaultMetaBackupRestoreAttempts, err)
-		if attempt < defaultMetaBackupRestoreAttempts {
-			timer := time.NewTimer(defaultMetaBackupRestoreBackoff)
+		for i := 0; i < defaultMetaBackupRestoreAttempts && m.isRestorePending(); i++ {
+			rCtx, cancel := context.WithTimeout(ctx, defaultMetaBackupRestoreTimeout)
+			_, _, err := m.restoreAndMerge(rCtx)
+			cancel()
+			if err == nil || i+1 >= defaultMetaBackupRestoreAttempts {
+				break
+			}
+			t := time.NewTimer(defaultMetaBackupRestoreBackoff)
 			select {
-			case <-timer.C:
+			case <-t.C:
 			case <-ctx.Done():
-				timer.Stop()
+				t.Stop()
 				return
 			case <-m.stopCh:
-				timer.Stop()
+				t.Stop()
 				return
 			}
 		}
 	}
-	log.Warnf("s3 meta backup: auto-restore did not succeed after %d attempts; keeping cloud backup protected until auto-restore completes", defaultMetaBackupRestoreAttempts)
-}
-
-func (m *s3MetaBackupManager) loop(ctx context.Context) {
-	debounce := time.Duration(m.cfg.DebounceSeconds) * time.Second
-	maxWait := time.Duration(m.cfg.MaxIntervalSec) * time.Second
-	retryDelay := defaultMetaBackupRetryInterval
-	if maxWait < retryDelay {
-		retryDelay = maxWait
+	var debT, maxT, retT *time.Timer
+	var debC, maxC, retC <-chan time.Time
+	stopAll := func() {
+		for _, t := range []*time.Timer{debT, maxT, retT} {
+			if t != nil {
+				t.Stop()
+			}
+		}
+		debT, maxT, retT, debC, maxC, retC = nil, nil, nil, nil, nil, nil
 	}
-
-	var debounceTimer *time.Timer
-	var maxTimer *time.Timer
-	var retryTimer *time.Timer
-	var debounceC <-chan time.Time
-	var maxC <-chan time.Time
-	var retryC <-chan time.Time
-
-	stopTimers := func() {
-		if debounceTimer != nil {
-			debounceTimer.Stop()
-			debounceTimer = nil
-			debounceC = nil
-		}
-		if maxTimer != nil {
-			maxTimer.Stop()
-			maxTimer = nil
-			maxC = nil
-		}
-		if retryTimer != nil {
-			retryTimer.Stop()
-			retryTimer = nil
-			retryC = nil
-		}
-	}
-	defer stopTimers()
-
-	scheduleRetry := func() {
-		if retryTimer == nil {
-			retryTimer = time.NewTimer(retryDelay)
-			retryC = retryTimer.C
-		}
-	}
-
-	// If initial auto-restore exhausted its startup attempts (e.g., network
-	// outage at boot), keep retrying restore in the background before any sync
-	// is allowed to write to cloud.
+	defer stopAll()
 	if m.isRestorePending() {
-		scheduleRetry()
+		retT = time.NewTimer(defaultMetaBackupRetryInterval)
+		retC = retT.C
 	}
-
-	flush := func() {
-		stopTimers()
+	doSync := func() {
+		stopAll()
 		if m.isRestorePending() {
-			restoreCtx, cancel := context.WithTimeout(ctx, defaultMetaBackupRestoreTimeout)
-			n, restored, err := m.restoreAndMerge(restoreCtx)
+			rCtx, cancel := context.WithTimeout(ctx, defaultMetaBackupRestoreTimeout)
+			_, _, rerr := m.restoreAndMerge(rCtx)
 			cancel()
-			if err != nil {
-				log.Warnf("s3 meta backup: deferred auto-restore from %s failed: %v", m.cfg.Path, err)
-				scheduleRetry()
+			if rerr != nil {
+				retT = time.NewTimer(defaultMetaBackupRetryInterval)
+				retC = retT.C
 				return
 			}
-			if restored {
-				log.Infof("s3 meta backup: deferred auto-restore merged %d metadata records from %s", n, m.cfg.Path)
-			}
 		}
-		syncCtx, cancel := context.WithTimeout(ctx, defaultMetaBackupSyncTimeout)
-		defer cancel()
-		if err := m.SyncNow(syncCtx); err != nil {
-			log.Warnf("s3 meta backup: sync to %s failed: %v", m.cfg.Path, err)
-			scheduleRetry()
+		sCtx, cancel := context.WithTimeout(ctx, defaultMetaBackupSyncTimeout)
+		err := m.SyncNow(sCtx)
+		cancel()
+		if err != nil {
+			retT = time.NewTimer(defaultMetaBackupRetryInterval)
+			retC = retT.C
 		}
 	}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -456,324 +494,403 @@ func (m *s3MetaBackupManager) loop(ctx context.Context) {
 		case <-m.stopCh:
 			return
 		case <-m.dirtyCh:
-			if debounceTimer == nil {
-				debounceTimer = time.NewTimer(debounce)
-				debounceC = debounceTimer.C
-			} else {
-				if !debounceTimer.Stop() {
-					select {
-					case <-debounceTimer.C:
-					default:
-					}
-				}
-				debounceTimer.Reset(debounce)
+			if maxT == nil {
+				maxT = time.NewTimer(time.Duration(m.cfg.MaxIntervalSec) * time.Second)
+				maxC = maxT.C
 			}
-			if maxTimer == nil {
-				maxTimer = time.NewTimer(maxWait)
-				maxC = maxTimer.C
+			if debT != nil {
+				debT.Stop()
 			}
-		case <-debounceC:
-			flush()
+			debT = time.NewTimer(time.Duration(m.cfg.DebounceSeconds) * time.Second)
+			debC = debT.C
+		case <-m.compactCh:
+			doSync()
+		case <-debC:
+			doSync()
 		case <-maxC:
-			flush()
-		case <-retryC:
-			flush()
+			doSync()
+		case <-retC:
+			doSync()
 		}
 	}
 }
 
-func (m *s3MetaBackupManager) validateTargetPath() (string, error) {
-	target := path.Clean(strings.TrimSpace(m.cfg.Path))
-	if target == "" || target == "." || target == "/" || strings.HasSuffix(strings.TrimSpace(m.cfg.Path), "/") {
-		return "", fmt.Errorf("invalid s3 meta backup path %q", m.cfg.Path)
+func listStoreEntries(ctx context.Context, storeDir string) (snaps, deltas []storeSeqEntry, maxSeq uint64, err error) {
+	if s, ap, e := op.GetStorageAndActualPath(storeDir); e == nil && s != nil {
+		op.Cache.DeleteDirectory(s, ap)
 	}
-	if !strings.HasPrefix(target, "/") {
-		target = "/" + target
-	}
-	if buckets, err := getAndParseBuckets(); err == nil {
-		for _, b := range buckets {
-			bp := path.Clean("/" + strings.TrimPrefix(b.Path, "/"))
-			if bp == "/" || target == bp || strings.HasPrefix(target, bp+"/") {
-				log.Warnf("s3 meta backup: backup path %s is inside S3 bucket %q (%s); placing it outside S3 buckets is strongly recommended", target, b.Name, bp)
-				break
-			}
-		}
-	}
-	return target, nil
-}
-
-// uploadSnapshotBytes writes gzBytes to filePath via fs.PutDirectly with its
-// precomputed GCID attached.
-func uploadSnapshotBytes(ctx context.Context, filePath string, gzBytes []byte, fileGCID string) error {
-	parentDir := path.Dir(filePath)
-	obj := &model.Object{
-		Name:     path.Base(filePath),
-		Size:     int64(len(gzBytes)),
-		Modified: time.Now().UTC(),
-		Ctime:    time.Now().UTC(),
-		HashInfo: utils.NewHashInfo(hash_extend.GCID, fileGCID),
-	}
-	fsStream := &stream.FileStream{
-		Obj:      obj,
-		Reader:   bytes.NewReader(gzBytes),
-		Mimetype: "application/gzip",
-	}
-	if err := fs.PutDirectly(ctx, parentDir, fsStream); err != nil {
-		return errors.WithMessagef(err, "upload s3 meta snapshot to %s", filePath)
-	}
-	return nil
-}
-
-// verifyUploadedSnapshot confirms the uploaded snapshot at filePath is valid.
-// It evicts the parent directory cache first so stale non-Temp cache entries
-// from before a rename/overwrite can never mask the newly uploaded object,
-// skips hashless model.Temp placeholders via op.Get(..., true), checks strong
-// remote hashes when exposed, and falls back to reading back and verifying the
-// gzipped JSON payload whenever no verifiable strong hash is exposed.
-func (m *s3MetaBackupManager) verifyUploadedSnapshot(ctx context.Context, filePath string, gzBytes []byte, fileGCID, fileSHA256, recordsSHA256 string) error {
-	var stored model.Obj
-	if storage, actualPath, err := op.GetStorageAndActualPath(filePath); err == nil {
-		op.Cache.DeleteDirectory(storage, path.Dir(actualPath))
-		if obj, err := op.Get(ctx, storage, actualPath, true); err == nil && obj != nil && !model.ObjHasMask(obj, model.Temp) {
-			stored = obj
-		}
-	}
-	if stored != nil {
-		if stored.GetSize() != int64(len(gzBytes)) {
-			return fmt.Errorf("s3 meta snapshot size mismatch after upload: got %d want %d", stored.GetSize(), len(gzBytes))
-		}
-		h := stored.GetHash()
-		if cloudGCID := strings.TrimSpace(h.GetHash(hash_extend.GCID)); cloudGCID != "" {
-			if !strings.EqualFold(cloudGCID, fileGCID) {
-				return fmt.Errorf("s3 meta snapshot GCID mismatch after upload: got %s want %s", cloudGCID, fileGCID)
-			}
-			return nil
-		}
-		if cloudSHA256 := strings.TrimSpace(h.GetHash(utils.SHA256)); cloudSHA256 != "" {
-			if !strings.EqualFold(cloudSHA256, fileSHA256) {
-				return fmt.Errorf("s3 meta snapshot SHA-256 mismatch after upload: got %s want %s", cloudSHA256, fileSHA256)
-			}
-			return nil
-		}
-		if cloudMD5 := strings.TrimSpace(h.GetHash(utils.MD5)); cloudMD5 != "" {
-			sum := md5.Sum(gzBytes)
-			wantMD5 := hex.EncodeToString(sum[:])
-			if !strings.EqualFold(cloudMD5, wantMD5) {
-				return fmt.Errorf("s3 meta snapshot MD5 mismatch after upload: got %s want %s", cloudMD5, wantMD5)
-			}
-			return nil
-		}
-	}
-
-	// Driver either returned a model.Temp placeholder or does not expose a
-	// strong remote hash: read back and verify the snapshot payload directly.
-	snap, _, downloaded, err := m.downloadAndVerifySnapshotPath(ctx, filePath)
+	objs, err := fs.List(withNearestMeta(ctx, storeDir), storeDir, &fs.ListArgs{Refresh: true, NoLog: true})
 	if err != nil {
-		return errors.WithMessagef(err, "read-back verify uploaded s3 meta snapshot %s", filePath)
+		return nil, nil, 0, err
 	}
-	if !bytes.Equal(downloaded, gzBytes) || !strings.EqualFold(snap.RecordsSHA256, recordsSHA256) {
-		return fmt.Errorf("s3 meta snapshot read-back content mismatch at %s", filePath)
+	for _, o := range objs {
+		if o.IsDir() {
+			continue
+		}
+		if seq, ok := parseSeqFilename(o.GetName(), "snapshot-", ".json.gz"); ok {
+			snaps = append(snaps, storeSeqEntry{o.GetName(), seq})
+			maxSeq = max(maxSeq, seq)
+		} else if seq, ok := parseSeqFilename(o.GetName(), "delta-", ".json.gz"); ok {
+			deltas = append(deltas, storeSeqEntry{o.GetName(), seq})
+			maxSeq = max(maxSeq, seq)
+		}
 	}
-	return nil
+	return snaps, deltas, maxSeq, nil
 }
 
-// SyncNow exports all S3ObjectMeta rows as a verified gzipped snapshot, uploads
-// it to a sibling staging file first, verifies the staging file (excluding
-// model.Temp cache placeholders and falling back to read-back verification),
-// and promotes it to the target path only after verification succeeds so an
-// existing healthy cloud backup is never overwritten by a corrupted upload.
-func (m *s3MetaBackupManager) SyncNow(ctx context.Context) error {
-	if m.isRestorePending() {
-		return errMetaBackupRestorePending
-	}
-	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
-
-	if m.isRestorePending() {
-		return errMetaBackupRestorePending
-	}
-
-	targetPath, err := m.validateTargetPath()
-	if err != nil {
-		return err
-	}
-	rows, err := db.ListAllS3ObjectMeta()
-	if err != nil {
-		return err
-	}
-
+func (m *s3MetaBackupManager) ensureSeq(ctx context.Context) error {
 	m.mu.Lock()
-	rev := m.revision
-	prevRecordsSHA256 := m.lastSyncedRecordsSHA256
-	prevFileSHA256 := m.lastSyncedFileSHA256
+	ready := m.seqReady
 	m.mu.Unlock()
-
-	gzBytes, recordsSHA256, fileSHA256, fileGCID, err := MarshalS3MetaSnapshot(rows, rev)
-	if err != nil {
-		return err
-	}
-	if prevFileSHA256 != "" && recordsSHA256 == prevRecordsSHA256 {
+	if ready {
 		return nil
 	}
-
-	opCtx := withNearestMeta(ctx, targetPath)
-
-	parentDir := path.Dir(targetPath)
-	if err := ensureParentDir(opCtx, parentDir); err != nil {
-		return errors.WithMessagef(err, "create backup dir %s", parentDir)
+	m.seqMu.Lock()
+	defer m.seqMu.Unlock()
+	m.mu.Lock()
+	ready = m.seqReady
+	m.mu.Unlock()
+	if ready {
+		return nil
 	}
-
-	// Stage to a sibling file and verify before touching the live targetPath.
-	stagingPath := targetPath + ".tmp"
-	if err := uploadSnapshotBytes(opCtx, stagingPath, gzBytes, fileGCID); err != nil {
+	storeDir, err := m.resolveStoreDir()
+	if err != nil {
 		return err
 	}
-	if err := m.verifyUploadedSnapshot(opCtx, stagingPath, gzBytes, fileGCID, fileSHA256, recordsSHA256); err != nil {
-		_ = fs.Remove(opCtx, stagingPath)
+	snaps, deltas, maxObserved, err := listStoreEntries(ctx, storeDir)
+	if err != nil && !errs.IsObjectNotFound(err) {
 		return err
 	}
-
-	// Promote verified staging file to targetPath safely:
-	// - When targetPath already exists and the driver supports Rename, first
-	//   move targetPath -> .bak so ID-based cloud drives (e.g. Thunder) never
-	//   create duplicate filenames and failed promotions can roll back to .bak.
-	// - If Rename is not supported, fall back to writing targetPath directly
-	//   and keep stagingPath intact until targetPath passes verification.
-	targetName := path.Base(targetPath)
-	backupPath := targetPath + ".bak"
-	backupName := path.Base(backupPath)
-	promoted := false
-	movedOldToBak := false
-
-	renameByVirtualPath := func(virtualSrc, newName string) error {
-		st, actual, gerr := op.GetStorageAndActualPath(virtualSrc)
-		if gerr != nil {
-			return gerr
-		}
-		op.Cache.DeleteDirectory(st, path.Dir(actual))
-		return op.Rename(opCtx, st, actual, newName)
+	var maxSnap uint64
+	for _, s := range snaps {
+		maxSnap = max(maxSnap, s.seq)
 	}
-
-	if storage, actualStaging, err := op.GetStorageAndActualPath(stagingPath); err == nil {
-		if targetStorage, actualTarget, terr := op.GetStorageAndActualPath(targetPath); terr == nil && targetStorage == storage {
-			op.Cache.DeleteDirectory(storage, path.Dir(actualTarget))
-			_, existsErr := op.Get(opCtx, storage, actualTarget, true)
-			canPromoteByRename := true
-			if existsErr == nil {
-				_ = fs.Remove(opCtx, backupPath)
-				op.Cache.DeleteDirectory(storage, path.Dir(actualTarget))
-				if rerr := op.Rename(opCtx, storage, actualTarget, backupName); rerr == nil {
-					movedOldToBak = true
-				} else {
-					canPromoteByRename = false
-				}
-			}
-
-			if canPromoteByRename {
-				op.Cache.DeleteDirectory(storage, path.Dir(actualStaging))
-				if rerr := op.Rename(opCtx, storage, actualStaging, targetName); rerr == nil {
-					promoted = true
-				} else if movedOldToBak {
-					_ = renameByVirtualPath(backupPath, targetName)
-					movedOldToBak = false
-				}
-			}
+	m.mu.Lock()
+	m.seq, m.lastCompactedSeq, m.seqReady = max(m.seq, maxObserved), max(m.lastCompactedSeq, maxSnap), true
+	for _, d := range deltas {
+		if d.seq > m.lastCompactedSeq {
+			addSet(&m.uncompactedSeqs, d.seq)
 		}
 	}
+	m.mu.Unlock()
+	return nil
+}
 
-	if !promoted {
-		if err := uploadSnapshotBytes(opCtx, targetPath, gzBytes, fileGCID); err != nil {
-			// Keep verified stagingPath on disk/cloud as a recovery artifact
-			// if overwriting targetPath failed.
+// ApplyAndCommit atomically orders a local SQLite mutation with Group Commit
+// enqueueing under leaf m.mu and waits for the immutable cloud delta segment.
+func (m *s3MetaBackupManager) ApplyAndCommit(ctx context.Context, opItem s3MetaDeltaOp, localDBWrite func() (needCloud bool, err error)) error {
+	m.mu.Lock()
+	needCloud := true
+	var err error
+	if localDBWrite != nil {
+		if needCloud, err = localDBWrite(); err != nil {
+			m.mu.Unlock()
 			return err
 		}
 	}
-
-	if err := m.verifyUploadedSnapshot(opCtx, targetPath, gzBytes, fileGCID, fileSHA256, recordsSHA256); err != nil {
-		if movedOldToBak {
-			_ = fs.Remove(opCtx, targetPath)
-			_ = renameByVirtualPath(backupPath, targetName)
+	if m.restorePending {
+		addSet(&m.touchedPaths, opItem.Path)
+	}
+	_, pendingDel := m.pendingDeletes[opItem.Path]
+	shouldCommit := needCloud || m.restorePending || (opItem.Op == s3MetaOpDelete && pendingDel)
+	var req *deltaCommitReq
+	if shouldCommit {
+		req = &deltaCommitReq{op: opItem, done: make(chan error, 1)}
+		m.pendingCommits = append(m.pendingCommits, req)
+		if !m.commitInFlight {
+			m.commitInFlight, m.commitDoneCh = true, make(chan struct{})
+			go m.runCommitLeader(context.WithoutCancel(ctx))
 		}
-		return err
 	}
-
-	// Target is now verified; clean up temporary staging/backup siblings.
-	if movedOldToBak {
-		_ = fs.Remove(opCtx, backupPath)
-	}
-	if !promoted {
-		_ = fs.Remove(opCtx, stagingPath)
-	}
-
-	m.mu.Lock()
-	m.lastSyncedRecordsSHA256 = recordsSHA256
-	m.lastSyncedFileSHA256 = fileSHA256
-	m.lastSyncedGCID = fileGCID
-	m.lastSyncedRevision = rev
 	m.mu.Unlock()
+	if shouldCommit {
+		select {
+		case err = <-req.done:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		m.mu.Lock()
+		if err != nil {
+			if opItem.Op == s3MetaOpDelete {
+				addSet(&m.pendingDeletes, opItem.Path)
+			}
+			m.mu.Unlock()
+			return err
+		}
+		delete(m.pendingDeletes, opItem.Path)
+		m.mu.Unlock()
+	}
+	m.NotifyChanged()
 	return nil
 }
 
-func (m *s3MetaBackupManager) downloadAndVerifySnapshot(ctx context.Context) (*s3MetaSnapshot, []model.S3ObjectMeta, []byte, error) {
-	targetPath, err := m.validateTargetPath()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return m.downloadAndVerifySnapshotPath(withNearestMeta(ctx, targetPath), targetPath)
+func (m *s3MetaBackupManager) CommitPut(ctx context.Context, rec model.S3ObjectMeta) error {
+	recCopy := modelToRecord(rec)
+	return m.ApplyAndCommit(ctx, s3MetaDeltaOp{Op: s3MetaOpPut, Path: rec.Path, Record: &recCopy}, nil)
 }
 
-func (m *s3MetaBackupManager) downloadAndVerifySnapshotPath(opCtx context.Context, filePath string) (*s3MetaSnapshot, []model.S3ObjectMeta, []byte, error) {
+func (m *s3MetaBackupManager) CommitDelete(ctx context.Context, fp string) error {
+	return m.ApplyAndCommit(ctx, s3MetaDeltaOp{Op: s3MetaOpDelete, Path: fp}, nil)
+}
+
+func (m *s3MetaBackupManager) finishLeaderLocked() {
+	m.commitInFlight = false
+	ch := m.commitDoneCh
+	m.commitDoneCh = nil
+	m.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func (m *s3MetaBackupManager) runCommitLeader(baseCtx context.Context) {
+	storeDir, err := m.resolveStoreDir()
+	if err == nil {
+		initCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), defaultMetaBackupSyncTimeout)
+		err = m.ensureSeq(initCtx)
+		cancel()
+	}
+	if err != nil {
+		m.mu.Lock()
+		var drained []*deltaCommitReq
+		for _, b := range m.readyBatches {
+			drained = append(drained, b.reqs...)
+		}
+		drained = append(drained, m.pendingCommits...)
+		m.readyBatches, m.pendingCommits = nil, nil
+		m.finishLeaderLocked()
+		for _, r := range drained {
+			r.done <- err
+		}
+		return
+	}
+	for {
+		m.mu.Lock()
+		var batch sealedDeltaBatch
+		if len(m.readyBatches) > 0 {
+			batch, m.readyBatches = m.readyBatches[0], m.readyBatches[1:]
+		} else if len(m.pendingCommits) > 0 {
+			m.seq++
+			batch = sealedDeltaBatch{seq: m.seq, reqs: m.pendingCommits}
+			m.pendingCommits = nil
+			if m.restorePending {
+				addSet(&m.localDeltaSeqs, batch.seq)
+			}
+		} else {
+			m.finishLeaderLocked()
+			return
+		}
+		m.mu.Unlock()
+
+		lastIdx := make(map[string]int, len(batch.reqs))
+		for i, r := range batch.reqs {
+			lastIdx[r.op.Path] = i
+		}
+		ops := make([]s3MetaDeltaOp, 0, len(lastIdx))
+		for i, r := range batch.reqs {
+			if lastIdx[r.op.Path] == i {
+				ops = append(ops, r.op)
+			}
+		}
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), defaultMetaBackupSyncTimeout)
+		opCtx = withNearestMeta(opCtx, storeDir)
+		if err = ensureParentDir(opCtx, storeDir); err == nil {
+			if gz, _, fSHA, fGCID, merr := MarshalS3MetaDelta(ops, batch.seq); merr != nil {
+				err = merr
+			} else {
+				err = m.uploadAndVerifyMeta(opCtx, path.Join(storeDir, deltaFilename(batch.seq)), gz, fGCID, fSHA, func(b []byte) error {
+					_, e := UnmarshalAndVerifyS3MetaDelta(b)
+					return e
+				})
+			}
+		}
+		cancel()
+		if err == nil {
+			m.mu.Lock()
+			if batch.seq > m.lastCompactedSeq {
+				addSet(&m.uncompactedSeqs, batch.seq)
+			}
+			compact := !m.restorePending && len(m.uncompactedSeqs) >= max(m.cfg.CompactDeltas, 1)
+			m.mu.Unlock()
+			if compact {
+				signalCh(m.compactCh)
+			}
+		}
+		for _, r := range batch.reqs {
+			r.done <- err
+		}
+	}
+}
+
+func (m *s3MetaBackupManager) uploadAndVerifyMeta(ctx context.Context, filePath string, gzBytes []byte, fileGCID, fileSHA256 string, verifyPayload func([]byte) error) error {
+	opCtx, ok := withNearestMeta(ctx, filePath), false
+	defer func() {
+		if !ok {
+			_ = fs.Remove(opCtx, filePath)
+		}
+	}()
+	fsStream := &stream.FileStream{
+		Obj:    &model.Object{Name: path.Base(filePath), Size: int64(len(gzBytes)), Modified: time.Now(), Ctime: time.Now(), HashInfo: utils.NewHashInfo(hash_extend.GCID, fileGCID)},
+		Reader: bytes.NewReader(gzBytes), Mimetype: "application/gzip",
+	}
+	if err := fs.PutDirectly(opCtx, path.Dir(filePath), fsStream, true); err != nil {
+		return err
+	}
+	if s, ap, err := op.GetStorageAndActualPath(filePath); err == nil && s != nil {
+		op.Cache.DeleteDirectory(s, path.Dir(ap))
+		if obj, gerr := op.Get(opCtx, s, ap, true); gerr == nil && obj != nil && !model.ObjHasMask(obj, model.Temp) {
+			if obj.GetSize() != int64(len(gzBytes)) {
+				return fmt.Errorf("s3 meta backup: size mismatch got %d want %d", obj.GetSize(), len(gzBytes))
+			}
+			md5Sum := md5.Sum(gzBytes)
+			for _, c := range []struct {
+				ht   *utils.HashType
+				want string
+			}{{hash_extend.GCID, fileGCID}, {utils.SHA256, fileSHA256}, {utils.MD5, hex.EncodeToString(md5Sum[:])}} {
+				if got := strings.TrimSpace(obj.GetHash().GetHash(c.ht)); got != "" {
+					if !strings.EqualFold(got, c.want) {
+						return fmt.Errorf("s3 meta backup: %s mismatch", c.ht.Name)
+					}
+					ok = true
+					return nil
+				}
+			}
+		}
+	}
+	downloaded, err := m.downloadMeta(opCtx, filePath)
+	if err == nil && !bytes.Equal(downloaded, gzBytes) {
+		err = errors.New("s3 meta backup: payload verification mismatch")
+	}
+	if err == nil && verifyPayload != nil {
+		err = verifyPayload(downloaded)
+	}
+	ok = err == nil
+	return err
+}
+
+func (m *s3MetaBackupManager) downloadMeta(opCtx context.Context, filePath string) ([]byte, error) {
+	opCtx = withNearestMeta(opCtx, filePath)
 	link, file, err := fs.Link(opCtx, filePath, model.LinkArgs{})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	defer link.Close()
-
+	defer func() { _ = link.Close() }()
 	size := link.ContentLength
 	if size <= 0 && file != nil {
 		size = file.GetSize()
 	}
 	if size > maxS3MetaSnapshotCompressed {
-		return nil, nil, nil, fmt.Errorf("s3 meta snapshot compressed size %d exceeds limit %d", size, maxS3MetaSnapshotCompressed)
+		return nil, fmt.Errorf("s3 meta backup: size %d exceeds limit", size)
 	}
 	rrf, err := stream.GetRangeReaderFromLink(size, link)
 	if err != nil {
-		return nil, nil, nil, errors.Wrap(err, "open s3 meta snapshot stream")
+		return nil, err
 	}
 	rd, err := rrf.RangeRead(opCtx, http_range.Range{Length: -1})
 	if err != nil {
-		return nil, nil, nil, errors.Wrap(err, "read s3 meta snapshot stream")
+		return nil, err
 	}
-	defer rd.Close()
-
-	gzBytes, err := io.ReadAll(io.LimitReader(rd, maxS3MetaSnapshotCompressed+1))
-	if err != nil {
-		return nil, nil, nil, errors.Wrap(err, "download s3 meta snapshot")
+	defer func() { _ = rd.Close() }()
+	data, err := io.ReadAll(io.LimitReader(rd, maxS3MetaSnapshotCompressed+1))
+	if err != nil || int64(len(data)) > maxS3MetaSnapshotCompressed {
+		return nil, fmt.Errorf("s3 meta backup: read or size limit exceeded: %v", err)
 	}
-	if int64(len(gzBytes)) > maxS3MetaSnapshotCompressed {
-		return nil, nil, nil, fmt.Errorf("s3 meta snapshot compressed payload exceeds limit %d", maxS3MetaSnapshotCompressed)
-	}
-
-	snap, records, err := UnmarshalAndVerifyS3MetaSnapshot(gzBytes)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return snap, records, gzBytes, nil
+	return data, nil
 }
 
-// MaybeAutoRestore restores from cloud when local s3_object_meta is empty (or
-// when a startup auto-restore is already marked pending and being retried).
-// Restored rows are merged with OnConflict DoNothing (and any paths deleted
-// during restore are skipped) so metadata written concurrently before or during
-// download is never overwritten.
+// SyncNow compacts current S3ObjectMeta rows into a new immutable snapshot and
+// prunes older snapshots and compacted deltas only after verification succeeds.
+func (m *s3MetaBackupManager) SyncNow(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m.isRestorePending() {
+		return errMetaBackupRestorePending
+	}
+	m.ioMu.Lock()
+	defer m.ioMu.Unlock()
+	if m.isRestorePending() {
+		return errMetaBackupRestorePending
+	}
+	storeDir, err := m.resolveStoreDir()
+	if err != nil {
+		return err
+	}
+	if err := m.ensureSeq(ctx); err != nil {
+		return err
+	}
+	opCtx, cancel := context.WithTimeout(ctx, defaultMetaBackupSyncTimeout)
+	defer cancel()
+	opCtx = withNearestMeta(opCtx, storeDir)
+	if err := ensureParentDir(opCtx, storeDir); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	rows, err := db.ListAllS3ObjectMeta()
+	if err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	sealed := len(m.readyBatches)
+	if len(m.pendingCommits) > 0 {
+		m.seq++
+		bSeq := m.seq
+		if m.restorePending {
+			addSet(&m.localDeltaSeqs, bSeq)
+		}
+		m.readyBatches = append(m.readyBatches, sealedDeltaBatch{seq: bSeq, reqs: m.pendingCommits})
+		m.pendingCommits = nil
+		sealed++
+	}
+	m.seq++
+	snapSeq := m.seq
+	m.revision = max(m.revision, snapSeq)
+	rev, prevSHA, uncompacted := m.revision, m.lastSyncedRecordsSHA256, len(m.uncompactedSeqs)+sealed
+	m.mu.Unlock()
+
+	gz, recSHA, fSHA, fGCID, err := MarshalS3MetaSnapshot(rows, rev)
+	if err != nil {
+		return err
+	}
+	if prevSHA != "" && recSHA == prevSHA && uncompacted == 0 {
+		return nil
+	}
+	if err := m.uploadAndVerifyMeta(opCtx, path.Join(storeDir, snapshotFilename(snapSeq)), gz, fGCID, fSHA, func(b []byte) error {
+		_, _, e := UnmarshalAndVerifyS3MetaSnapshot(b)
+		return e
+	}); err != nil {
+		return err
+	}
+	if snaps, deltas, _, lerr := listStoreEntries(opCtx, storeDir); lerr == nil {
+		for _, s := range snaps {
+			if s.seq < snapSeq {
+				_ = fs.Remove(opCtx, path.Join(storeDir, s.name))
+			}
+		}
+		for _, d := range deltas {
+			if d.seq <= snapSeq {
+				_ = fs.Remove(opCtx, path.Join(storeDir, d.name))
+			}
+		}
+	}
+	m.mu.Lock()
+	m.lastSyncedRecordsSHA256, m.lastCompactedSeq = recSHA, max(m.lastCompactedSeq, snapSeq)
+	for d := range m.uncompactedSeqs {
+		if d <= snapSeq {
+			delete(m.uncompactedSeqs, d)
+		}
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// MaybeAutoRestore restores from cloud when local s3_object_meta is empty or
+// a startup auto-restore is still pending.
 func (m *s3MetaBackupManager) MaybeAutoRestore(ctx context.Context) (int, bool, error) {
 	if !m.isRestorePending() {
-		count, err := db.CountS3ObjectMeta()
-		if err != nil {
+		n, err := db.CountS3ObjectMeta()
+		if err != nil || n > 0 {
 			return 0, false, err
-		}
-		if count > 0 {
-			return 0, false, nil
 		}
 		m.setRestorePending(true)
 	}
@@ -781,77 +898,126 @@ func (m *s3MetaBackupManager) MaybeAutoRestore(ctx context.Context) (int, bool, 
 }
 
 func (m *s3MetaBackupManager) restoreAndMerge(ctx context.Context) (int, bool, error) {
-	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
-
-	preExistingCount, err := db.CountS3ObjectMeta()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.ioMu.Lock()
+	defer m.ioMu.Unlock()
+	storeDir, err := m.resolveStoreDir()
 	if err != nil {
 		return 0, false, err
 	}
-
+	preExisting, err := db.CountS3ObjectMeta()
+	if err != nil {
+		return 0, false, err
+	}
 	m.mu.Lock()
 	revBefore := m.revision
 	m.mu.Unlock()
 
-	// Network download & verification run without metaOpMu so concurrent S3
-	// PUTs and DELETEs remain completely non-blocking during snapshot download.
-	snap, records, gzBytes, err := m.downloadAndVerifySnapshot(ctx)
-	if err != nil {
-		if errs.IsObjectNotFound(err) {
-			m.setRestorePending(false)
+	opCtx := withNearestMeta(ctx, storeDir)
+	snaps, deltas, maxObserved, listErr := listStoreEntries(opCtx, storeDir)
+	if listErr != nil {
+		if errs.IsObjectNotFound(listErr) {
+			m.mu.Lock()
+			m.seqReady = true
+			m.clearRestoreLocked()
+			m.mu.Unlock()
 			return 0, false, nil
 		}
-		return 0, false, err
+		return 0, false, listErr
 	}
+	sort.Slice(snaps, func(i, j int) bool { return snaps[i].seq > snaps[j].seq })
+	sort.Slice(deltas, func(i, j int) bool { return deltas[i].seq < deltas[j].seq })
 
-	// Acquire exclusive metaOpMu only for the fast local SQLite merge + flag
-	// flip so concurrent PUTs/DELETEs are strictly linearizable with the merge
-	// and can never race with delete-set reconciliation.
-	m.metaOpMu.Lock()
-	m.mu.Lock()
-	deleted := m.deletedDuringRestore
-	m.mu.Unlock()
-
-	filtered := records
-	if len(deleted) > 0 {
-		filtered = make([]model.S3ObjectMeta, 0, len(records))
-		for _, r := range records {
-			if _, wasDeleted := deleted[r.Path]; !wasDeleted {
-				filtered = append(filtered, r)
+	stateMap := map[string]model.S3ObjectMeta{}
+	var baseSeq uint64
+	var baseSnap *s3MetaSnapshot
+	var lastSnapErr error
+	for _, s := range snaps {
+		raw, derr := m.downloadMeta(opCtx, path.Join(storeDir, s.name))
+		if derr == nil {
+			if snap, models, verr := UnmarshalAndVerifyS3MetaSnapshot(raw); verr == nil {
+				for _, rec := range models {
+					stateMap[rec.Path] = rec
+				}
+				baseSeq, baseSnap = s.seq, snap
+				break
+			} else {
+				lastSnapErr = verr
+			}
+		} else {
+			lastSnapErr = derr
+		}
+	}
+	if len(snaps) > 0 && baseSnap == nil && lastSnapErr != nil {
+		return 0, false, lastSnapErr
+	}
+	var replayed []uint64
+	for _, d := range deltas {
+		if d.seq <= baseSeq {
+			continue
+		}
+		m.mu.Lock()
+		_, skip := m.localDeltaSeqs[d.seq]
+		m.mu.Unlock()
+		if skip {
+			continue
+		}
+		raw, derr := m.downloadMeta(opCtx, path.Join(storeDir, d.name))
+		if derr != nil {
+			return 0, false, derr
+		}
+		seg, verr := UnmarshalAndVerifyS3MetaDelta(raw)
+		if verr != nil {
+			return 0, false, verr
+		}
+		for _, o := range seg.Ops {
+			if o.Op == s3MetaOpPut && o.Record != nil {
+				stateMap[o.Path] = recordToModel(*o.Record)
+			} else if o.Op == s3MetaOpDelete {
+				delete(stateMap, o.Path)
 			}
 		}
+		replayed = append(replayed, d.seq)
+	}
+	if baseSnap == nil && len(replayed) == 0 {
+		m.mu.Lock()
+		m.seq, m.seqReady = max(m.seq, maxObserved), true
+		m.clearRestoreLocked()
+		m.mu.Unlock()
+		return 0, false, nil
 	}
 
+	m.mu.Lock()
+	filtered := make([]model.S3ObjectMeta, 0, len(stateMap))
+	for p, rec := range stateMap {
+		if _, touched := m.touchedPaths[p]; !touched {
+			filtered = append(filtered, rec)
+		}
+	}
 	inserted, err := db.MergeS3ObjectMetaMissing(filtered)
 	if err != nil {
-		m.metaOpMu.Unlock()
+		m.mu.Unlock()
 		return 0, false, err
 	}
-
-	fileSum := sha256.Sum256(gzBytes)
-	m.mu.Lock()
-	localDiverged := preExistingCount > 0 || m.revision != revBefore || len(m.deletedDuringRestore) > 0 || inserted != len(records)
-	if snap.Revision > m.revision {
-		m.revision = snap.Revision
+	diverged := preExisting > 0 || m.revision != revBefore || len(m.touchedPaths) > 0 || inserted != len(stateMap)
+	m.seq, m.seqReady, m.lastCompactedSeq = max(m.seq, maxObserved), true, max(m.lastCompactedSeq, baseSeq)
+	if baseSnap != nil {
+		m.revision = max(m.revision, baseSnap.Revision)
 	}
-	m.restorePending = false
-	m.deletedDuringRestore = nil
-	if !localDiverged {
-		m.lastSyncedRecordsSHA256 = snap.RecordsSHA256
-		m.lastSyncedFileSHA256 = hex.EncodeToString(fileSum[:])
-		m.lastSyncedGCID = computeGCID(gzBytes)
-		m.lastSyncedRevision = snap.Revision
-	}
-	m.mu.Unlock()
-	m.metaOpMu.Unlock()
-
-	if localDiverged {
-		// Ensure writes/deletes that occurred while restore was pending or
-		// retrying are merged into the cloud backup once restore completes.
-		select {
-		case m.dirtyCh <- struct{}{}:
-		default:
+	for _, d := range replayed {
+		if d > m.lastCompactedSeq {
+			addSet(&m.uncompactedSeqs, d)
 		}
+	}
+	if !diverged && len(replayed) == 0 && baseSnap != nil {
+		m.lastSyncedRecordsSHA256 = baseSnap.RecordsSHA256
+	}
+	m.clearRestoreLocked()
+	m.mu.Unlock()
+	if diverged || len(replayed) > 0 {
+		signalCh(m.dirtyCh)
 	}
 	return inserted, true, nil
 }

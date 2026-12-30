@@ -5,9 +5,13 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +23,25 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 )
+
+func listDiskStoreFiles(t *testing.T, dir, prefix string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), ".json.gz") {
+			out = append(out, e.Name())
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 func TestMarshalUnmarshalS3MetaSnapshotAndTamperDetection(t *testing.T) {
 	rows := []model.S3ObjectMeta{
@@ -47,6 +70,55 @@ func TestMarshalUnmarshalS3MetaSnapshotAndTamperDetection(t *testing.T) {
 	}
 }
 
+func TestMarshalUnmarshalS3MetaDeltaAndTamperDetection(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	ops := []s3MetaDeltaOp{
+		{
+			Op:   s3MetaOpPut,
+			Path: "/bucket/a.txt",
+			Record: &s3MetaSnapshotRecord{
+				Path:         "/bucket/a.txt",
+				ETag:         `"111"`,
+				MD5:          "111",
+				MetadataJSON: `{"X-Amz-Meta-Tag":"v1"}`,
+				Size:         10,
+				UpdatedAt:    now,
+			},
+		},
+		{
+			Op:   s3MetaOpDelete,
+			Path: "/bucket/gone.txt",
+		},
+	}
+
+	gz, opsSHA, fileSHA, fileGCID, err := MarshalS3MetaDelta(ops, 42)
+	if err != nil || opsSHA == "" || fileSHA == "" || len(fileGCID) != 40 {
+		t.Fatalf("MarshalS3MetaDelta = (opsSHA=%q fileSHA=%q gcid=%q err=%v)", opsSHA, fileSHA, fileGCID, err)
+	}
+
+	seg, err := UnmarshalAndVerifyS3MetaDelta(gz)
+	if err != nil || seg.Seq != 42 || seg.OpCount != 2 || len(seg.Ops) != 2 {
+		t.Fatalf("UnmarshalAndVerifyS3MetaDelta = (%+v, %v)", seg, err)
+	}
+	if seg.Ops[0].Op != s3MetaOpPut || seg.Ops[0].Record == nil || seg.Ops[0].Record.ETag != `"111"` {
+		t.Fatalf("decoded put op = %+v", seg.Ops[0])
+	}
+	if seg.Ops[1].Op != s3MetaOpDelete || seg.Ops[1].Path != "/bucket/gone.txt" {
+		t.Fatalf("decoded delete op = %+v", seg.Ops[1])
+	}
+
+	// Tampering with an op must fail SHA-256 verification.
+	seg.Ops[0].Record.ETag = `"tampered"`
+	badJSON, _ := json.Marshal(seg)
+	var badBuf bytes.Buffer
+	gw := gzip.NewWriter(&badBuf)
+	_, _ = gw.Write(badJSON)
+	_ = gw.Close()
+	if _, err := UnmarshalAndVerifyS3MetaDelta(badBuf.Bytes()); err == nil {
+		t.Fatal("expected tampered delta segment to fail SHA-256 verification")
+	}
+}
+
 func TestS3MetaBackupSyncWipeAndAutoRestore(t *testing.T) {
 	ctx := context.Background()
 	b, _ := setupMultipartBackend(t)
@@ -71,8 +143,10 @@ func TestS3MetaBackupSyncWipeAndAutoRestore(t *testing.T) {
 	if err := mgr.SyncNow(ctx); err != nil {
 		t.Fatalf("SyncNow: %+v", err)
 	}
-	if info, err := os.Stat(filepath.Join(backupRoot, "snapshots", "s3_meta.json.gz")); err != nil || info.Size() == 0 {
-		t.Fatalf("expected snapshot file on disk: info=%v err=%v", info, err)
+	snapDir := filepath.Join(backupRoot, "snapshots", "s3_meta.d")
+	snaps := listDiskStoreFiles(t, snapDir, "snapshot-")
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 snapshot file in %s, got %v", snapDir, snaps)
 	}
 	if _, restored, err := mgr.MaybeAutoRestore(ctx); err != nil || restored {
 		t.Fatalf("MaybeAutoRestore on non-empty DB = (restored=%v, err=%v), want (false, nil)", restored, err)
@@ -102,13 +176,13 @@ func TestS3MetaBackupSyncWipeAndAutoRestore(t *testing.T) {
 	mgr2.NotifyChanged()
 	mgr2.NotifyChanged()
 
-	debouncedDisk := filepath.Join(backupRoot, "debounced", "s3_meta.json.gz")
+	debouncedDir := filepath.Join(backupRoot, "debounced", "s3_meta.d")
 	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		if _, err := os.Stat(debouncedDisk); err == nil {
+		if len(listDiskStoreFiles(t, debouncedDir, "snapshot-")) > 0 {
 			return
 		}
 	}
-	t.Fatalf("debounced backup did not create %s within timeout", debouncedDisk)
+	t.Fatalf("debounced compaction did not create snapshot-* in %s within timeout", debouncedDir)
 }
 
 func TestS3MetaAutoRestorePreservesConcurrentWrites(t *testing.T) {
@@ -122,7 +196,7 @@ func TestS3MetaAutoRestorePreservesConcurrentWrites(t *testing.T) {
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	backupMount, _ := mountHookStorage(t, "TestPauseOnLinkDriver", "_backup", localDriverHooks{
 		link: func(ctx context.Context, d *local.Local, file model.Obj, args model.LinkArgs) (*model.Link, error) {
-			if armed.Load() {
+			if armed.Load() && strings.HasPrefix(file.GetName(), "snapshot-") {
 				select {
 				case entered <- struct{}{}:
 				default:
@@ -237,14 +311,16 @@ func TestS3MetaAutoRestoreRetryWithConcurrentPutPreservesCloudHistory(t *testing
 	firstFailed, allowSecond := make(chan struct{}, 1), make(chan struct{})
 	backupMount, backupRoot := mountHookStorage(t, "TestFailFirstLinkDriver", "_backup", localDriverHooks{
 		link: func(ctx context.Context, d *local.Local, file model.Obj, args model.LinkArgs) (*model.Link, error) {
-			if calls.Add(1) == 1 {
-				select {
-				case firstFailed <- struct{}{}:
-				default:
+			if file.GetName() == "snap.json.gz" || strings.HasPrefix(file.GetName(), "snapshot-") {
+				if calls.Add(1) == 1 {
+					select {
+					case firstFailed <- struct{}{}:
+					default:
+					}
+					return nil, context.DeadlineExceeded
 				}
-				return nil, context.DeadlineExceeded
+				<-allowSecond
 			}
-			<-allowSecond
 			return d.Link(ctx, file, args)
 		},
 	})
@@ -260,7 +336,11 @@ func TestS3MetaAutoRestoreRetryWithConcurrentPutPreservesCloudHistory(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(backupRoot, "snap.json.gz"), gzSeed, 0o644); err != nil {
+	seedDir := filepath.Join(backupRoot, "snap.d")
+	if err := os.MkdirAll(seedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, snapshotFilename(1)), gzSeed, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -282,6 +362,11 @@ func TestS3MetaAutoRestoreRetryWithConcurrentPutPreservesCloudHistory(t *testing
 	if _, err := b.PutObject(ctx, "mp", "fresh.txt", map[string]string{"X-Amz-Meta-Tag": "new"}, strings.NewReader("fresh-upload"), 12); err != nil {
 		close(allowSecond)
 		t.Fatalf("concurrent PutObject during backoff: %v", err)
+	}
+	deltas := listDiskStoreFiles(t, filepath.Join(backupRoot, "snap.d"), "delta-")
+	if len(deltas) != 1 || deltas[0] == "delta-00000000000000000001.json.gz" {
+		close(allowSecond)
+		t.Fatalf("expected immutable delta with seq > 1 during backoff, got %v", deltas)
 	}
 	if err := mgr.SyncNow(ctx); err != errMetaBackupRestorePending {
 		close(allowSecond)
@@ -305,7 +390,12 @@ func TestS3MetaAutoRestoreRetryWithConcurrentPutPreservesCloudHistory(t *testing
 	if err := mgr.SyncNow(ctx); err != nil {
 		t.Fatalf("post-restore SyncNow: %v", err)
 	}
-	cloudBytes, err := os.ReadFile(filepath.Join(backupRoot, "snap.json.gz"))
+	storeDir := filepath.Join(backupRoot, "snap.d")
+	snaps := listDiskStoreFiles(t, storeDir, "snapshot-")
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 compacted snapshot in %s, got %v", storeDir, snaps)
+	}
+	cloudBytes, err := os.ReadFile(filepath.Join(storeDir, snaps[0]))
 	if err != nil {
 		t.Fatalf("read final cloud snapshot: %v", err)
 	}
@@ -341,7 +431,12 @@ func TestS3MetaBackupSyncNowRejectsCorruptWriteBehindTempCacheAndPreservesOldSna
 	if err := mgr.SyncNow(ctx); err != nil {
 		t.Fatalf("healthy v1 SyncNow: %v", err)
 	}
-	goodV1Bytes, err := os.ReadFile(filepath.Join(backupRoot, "snap.json.gz"))
+	storeDir := filepath.Join(backupRoot, "snap.d")
+	v1Snaps := listDiskStoreFiles(t, storeDir, "snapshot-")
+	if len(v1Snaps) != 1 {
+		t.Fatalf("expected 1 v1 snapshot, got %v", v1Snaps)
+	}
+	goodV1Bytes, err := os.ReadFile(filepath.Join(storeDir, v1Snaps[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,31 +449,363 @@ func TestS3MetaBackupSyncNowRejectsCorruptWriteBehindTempCacheAndPreservesOldSna
 		t.Fatal("expected SyncNow to fail when driver writes equal-length corrupted snapshot behind model.Temp cache")
 	}
 
-	afterBytes, err := os.ReadFile(filepath.Join(backupRoot, "snap.json.gz"))
+	afterSnaps := listDiskStoreFiles(t, storeDir, "snapshot-")
+	if len(afterSnaps) != 1 || afterSnaps[0] != v1Snaps[0] {
+		t.Fatalf("corrupt new snapshot should have been removed and v1 preserved: got %v want [%s]", afterSnaps, v1Snaps[0])
+	}
+	afterBytes, err := os.ReadFile(filepath.Join(storeDir, v1Snaps[0]))
 	if err != nil || !bytes.Equal(afterBytes, goodV1Bytes) {
 		t.Fatalf("previous healthy cloud snapshot was lost or modified: err=%v", err)
 	}
 	if _, recs, err := UnmarshalAndVerifyS3MetaSnapshot(afterBytes); err != nil || len(recs) != 1 {
 		t.Fatalf("preserved v1 snapshot unreadable: (%+v, %v)", recs, err)
 	}
-	if _, err := os.Stat(filepath.Join(backupRoot, "snap.json.gz.tmp")); !os.IsNotExist(err) {
-		t.Fatalf("failed staging file snap.json.gz.tmp should have been cleaned up, stat err=%v", err)
-	}
 
 	corruptPut.Store(false)
 	if err := mgr.SyncNow(ctx); err != nil {
 		t.Fatalf("2nd healthy SyncNow on cached driver failed: %v", err)
 	}
-	v2Bytes, err := os.ReadFile(filepath.Join(backupRoot, "snap.json.gz"))
+	v2Snaps := listDiskStoreFiles(t, storeDir, "snapshot-")
+	if len(v2Snaps) != 1 || v2Snaps[0] == v1Snaps[0] {
+		t.Fatalf("expected 1 new compacted snapshot after 2nd SyncNow, got %v", v2Snaps)
+	}
+	v2Bytes, err := os.ReadFile(filepath.Join(storeDir, v2Snaps[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, recs, err := UnmarshalAndVerifyS3MetaSnapshot(v2Bytes); err != nil || len(recs) != 2 {
 		t.Fatalf("v2 snapshot after 2nd SyncNow = (%+v, %v), want 2 records", recs, err)
 	}
-	for _, leftover := range []string{"snap.json.gz.tmp", "snap.json.gz.bak"} {
-		if _, err := os.Stat(filepath.Join(backupRoot, leftover)); !os.IsNotExist(err) {
-			t.Fatalf("leftover temp file %s remained after successful SyncNow", leftover)
+	if leftover := listDiskStoreFiles(t, storeDir, "delta-"); len(leftover) != 0 {
+		t.Fatalf("compacted deltas remained after SyncNow: %v", leftover)
+	}
+}
+
+func TestS3MetaCommitLogDurabilityAndFailurePropagation(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupMultipartBackend(t)
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var failPut atomic.Bool
+	putErr := errors.New("cloud delta write failed")
+	backupMount, backupRoot := mountHookStorage(t, "TestDeltaFailureDriver", "_faildelta", localDriverHooks{
+		put: func(ctx context.Context, d *local.Local, dstDir model.Obj, st model.FileStreamer, up driver.UpdateProgress) error {
+			if failPut.Load() {
+				return putErr
+			}
+			return d.Put(ctx, dstDir, st, up)
+		},
+	})
+
+	mgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable: true, Path: backupMount + "/store", AutoRestore: true, CompactDeltas: 32,
+	})
+	b.metaBackup = mgr
+	b.onMetaChanged = mgr.NotifyChanged
+
+	if _, err := b.PutObject(ctx, "mp", "a.txt", map[string]string{"X-Amz-Meta-K": "va"}, strings.NewReader("alpha"), 5); err != nil {
+		t.Fatalf("PutObject a.txt: %v", err)
+	}
+	if _, err := b.PutObject(ctx, "mp", "b.txt", map[string]string{"X-Amz-Meta-K": "vb"}, strings.NewReader("beta"), 4); err != nil {
+		t.Fatalf("PutObject b.txt: %v", err)
+	}
+	if _, err := b.DeleteObject(ctx, "mp", "a.txt"); err != nil {
+		t.Fatalf("DeleteObject a.txt: %v", err)
+	}
+
+	storeDir := filepath.Join(backupRoot, "store")
+	if snaps := listDiskStoreFiles(t, storeDir, "snapshot-"); len(snaps) != 0 {
+		t.Fatalf("expected 0 snapshots before compaction, got %v", snaps)
+	}
+	deltas := listDiskStoreFiles(t, storeDir, "delta-")
+	if len(deltas) != 3 {
+		t.Fatalf("expected 3 immutable delta files, got %v", deltas)
+	}
+
+	// Wipe SQLite without ever running SyncNow compaction; MaybeAutoRestore must replay deltas.
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+	restoreMgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable: true, Path: backupMount + "/store", AutoRestore: true,
+	})
+	n, restored, err := restoreMgr.MaybeAutoRestore(ctx)
+	if err != nil || !restored || n != 1 {
+		t.Fatalf("MaybeAutoRestore replay = (n=%d, restored=%v, err=%v), want (1, true, nil)", n, restored, err)
+	}
+	bucket, _ := getBucketByName("mp")
+	if _, err := db.GetS3ObjectMeta(bucket.Path + "/a.txt"); err == nil {
+		t.Fatal("deleted a.txt should not be present after delta replay")
+	}
+	if metaB, err := db.GetS3ObjectMeta(bucket.Path + "/b.txt"); err != nil || metaB.ETag != md5Quoted("beta") {
+		t.Fatalf("replayed b.txt = (%+v, %v), want ETag=%q", metaB, err, md5Quoted("beta"))
+	}
+
+	// Cloud backup write failure must propagate to both PutObject and DeleteObject.
+	failPut.Store(true)
+	if _, err := b.PutObject(ctx, "mp", "c.txt", nil, strings.NewReader("charlie"), 7); err == nil {
+		t.Fatal("expected PutObject to return error when cloud delta log write fails")
+	}
+	if _, err := b.DeleteObject(ctx, "mp", "b.txt"); err == nil {
+		t.Fatal("expected DeleteObject to return error when cloud delta log write fails")
+	}
+
+	// Retry DeleteObject after recovery should still emit the delete delta.
+	failPut.Store(false)
+	if _, err := b.DeleteObject(ctx, "mp", "b.txt"); err != nil {
+		t.Fatalf("retry DeleteObject after cloud recovery: %v", err)
+	}
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+	restoreMgr2 := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable: true, Path: backupMount + "/store", AutoRestore: true,
+	})
+	if n2, restored2, err := restoreMgr2.MaybeAutoRestore(ctx); err != nil || !restored2 || n2 != 0 {
+		t.Fatalf("replay after retry delete = (n=%d, restored=%v, err=%v), want (0, true, nil)", n2, restored2, err)
+	}
+}
+
+func TestS3MetaGroupCommitBatchesConcurrentWrites(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupMultipartBackend(t)
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	backupMount, backupRoot := mountHookStorage(t, "TestGroupCommitLatencyDriver", "_group", localDriverHooks{
+		put: func(ctx context.Context, d *local.Local, dstDir model.Obj, st model.FileStreamer, up driver.UpdateProgress) error {
+			time.Sleep(25 * time.Millisecond)
+			return d.Put(ctx, dstDir, st, up)
+		},
+	})
+
+	mgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable: true, Path: backupMount + "/groupstore", AutoRestore: true, CompactDeltas: 100,
+	})
+	b.metaBackup = mgr
+	b.onMetaChanged = mgr.NotifyChanged
+
+	const total = 20
+	var wg sync.WaitGroup
+	errsCh := make(chan error, total)
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			key := fmt.Sprintf("obj-%02d.txt", idx)
+			payload := fmt.Sprintf("payload-%02d", idx)
+			_, err := b.PutObject(ctx, "mp", key, map[string]string{"X-Amz-Meta-Idx": fmt.Sprintf("%d", idx)}, strings.NewReader(payload), int64(len(payload)))
+			if err != nil {
+				errsCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errsCh)
+	for err := range errsCh {
+		t.Fatalf("concurrent PutObject failed: %v", err)
+	}
+
+	deltas := listDiskStoreFiles(t, filepath.Join(backupRoot, "groupstore"), "delta-")
+	if len(deltas) == 0 || len(deltas) >= total {
+		t.Fatalf("expected Group Commit to batch 20 concurrent writes into < 20 delta files, got %d (%v)", len(deltas), deltas)
+	}
+
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+	restoreMgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable: true, Path: backupMount + "/groupstore", AutoRestore: true,
+	})
+	n, restored, err := restoreMgr.MaybeAutoRestore(ctx)
+	if err != nil || !restored || n != total {
+		t.Fatalf("MaybeAutoRestore after group commit = (n=%d, restored=%v, err=%v), want (%d, true, nil)", n, restored, err, total)
+	}
+	for i := 0; i < total; i++ {
+		key := fmt.Sprintf("obj-%02d.txt", i)
+		payload := fmt.Sprintf("payload-%02d", i)
+		h, err := b.HeadObject(ctx, "mp", key)
+		if err != nil || h.ETag != md5Quoted(payload) || h.Metadata["X-Amz-Meta-Idx"] != fmt.Sprintf("%d", i) {
+			t.Fatalf("HeadObject(%s) = (%+v, %v)", key, h, err)
 		}
+	}
+}
+
+func TestS3MetaCompactionCreatesNewSnapshotWithoutOverwritingOldOnFailure(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupMultipartBackend(t)
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var corruptPut atomic.Bool
+	backupMount, backupRoot := mountHookStorage(t, "TestCompactPreserveOldDriver", "_compact", localDriverHooks{
+		config: func(c driver.Config) driver.Config { c.NoCache = false; return c },
+		get:    func(context.Context, *local.Local, string) (model.Obj, error) { return nil, errs.NotImplement },
+		put: func(ctx context.Context, d *local.Local, dstDir model.Obj, st model.FileStreamer, up driver.UpdateProgress) error {
+			if corruptPut.Load() {
+				garbage := bytes.Repeat([]byte("Z"), int(st.GetSize()))
+				return os.WriteFile(filepath.Join(dstDir.GetPath(), st.GetName()), garbage, 0o644)
+			}
+			return d.Put(ctx, dstDir, st, up)
+		},
+	})
+
+	mgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable: true, Path: backupMount + "/store", AutoRestore: true, CompactDeltas: 3,
+	})
+	b.metaBackup = mgr
+	b.onMetaChanged = mgr.NotifyChanged
+
+	if _, err := b.PutObject(ctx, "mp", "one.txt", nil, strings.NewReader("one"), 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SyncNow(ctx); err != nil {
+		t.Fatalf("initial SyncNow: %v", err)
+	}
+	storeDir := filepath.Join(backupRoot, "store")
+	snap1 := listDiskStoreFiles(t, storeDir, "snapshot-")
+	if len(snap1) != 1 {
+		t.Fatalf("expected 1 snapshot, got %v", snap1)
+	}
+
+	if _, err := b.PutObject(ctx, "mp", "two.txt", nil, strings.NewReader("two"), 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.PutObject(ctx, "mp", "three.txt", nil, strings.NewReader("three"), 5); err != nil {
+		t.Fatal(err)
+	}
+	deltasBeforeFail := listDiskStoreFiles(t, storeDir, "delta-")
+	if len(deltasBeforeFail) != 2 {
+		t.Fatalf("expected 2 deltas before failed compaction, got %v", deltasBeforeFail)
+	}
+
+	// Failed compaction must delete the corrupt new snapshot and keep old snapshot + deltas intact.
+	corruptPut.Store(true)
+	if err := mgr.SyncNow(ctx); err == nil {
+		t.Fatal("expected SyncNow to fail on corrupt snapshot write")
+	}
+	corruptPut.Store(false)
+
+	snapsAfterFail := listDiskStoreFiles(t, storeDir, "snapshot-")
+	deltasAfterFail := listDiskStoreFiles(t, storeDir, "delta-")
+	if len(snapsAfterFail) != 1 || snapsAfterFail[0] != snap1[0] {
+		t.Fatalf("old snapshot changed after failed compaction: got %v want %v", snapsAfterFail, snap1)
+	}
+	if len(deltasAfterFail) != 2 {
+		t.Fatalf("deltas lost after failed compaction: got %v want %v", deltasAfterFail, deltasBeforeFail)
+	}
+
+	// Verify wiping DB + MaybeAutoRestore recovers all 3 objects from old snapshot + preserved deltas!
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+	restoreMgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable: true, Path: backupMount + "/store", AutoRestore: true,
+	})
+	if n, restored, err := restoreMgr.MaybeAutoRestore(ctx); err != nil || !restored || n != 3 {
+		t.Fatalf("restore from preserved snapshot+deltas = (n=%d, restored=%v, err=%v), want (3, true, nil)", n, restored, err)
+	}
+
+	// Healthy compaction writes a new snapshot and prunes old snapshot + deltas.
+	if err := mgr.SyncNow(ctx); err != nil {
+		t.Fatalf("healthy SyncNow: %v", err)
+	}
+	snap2 := listDiskStoreFiles(t, storeDir, "snapshot-")
+	if len(snap2) != 1 || snap2[0] == snap1[0] {
+		t.Fatalf("expected 1 new snapshot after compaction, got %v", snap2)
+	}
+	if leftover := listDiskStoreFiles(t, storeDir, "delta-"); len(leftover) != 0 {
+		t.Fatalf("expected 0 leftover deltas after compaction, got %v", leftover)
+	}
+}
+
+func TestS3ExternalDeleteDoesNotResurrectStaleMetadata(t *testing.T) {
+	ctx := context.Background()
+	b, localRoot := setupMultipartBackend(t)
+
+	payload := []byte("identical-reupload-bytes")
+	if _, err := b.PutObject(ctx, "mp", "a.txt", map[string]string{"X-Amz-Meta-Secret": "old"}, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+
+	// Delete directly on underlying storage (outside S3, e.g. Web UI/WebDAV).
+	diskPath := filepath.Join(localRoot, "a.txt")
+	if err := os.Remove(diskPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// HeadObject returns KeyNotFound and lazily deletes the orphaned DB row.
+	if _, err := b.HeadObject(ctx, "mp", "a.txt"); err == nil {
+		t.Fatal("expected HeadObject on externally deleted file to return error")
+	}
+	bucket, _ := getBucketByName("mp")
+	if rec, err := db.GetS3ObjectMeta(bucket.Path + "/a.txt"); err == nil && rec != nil {
+		t.Fatalf("expected orphaned DB row to be lazily deleted, got %+v", rec)
+	}
+
+	// Re-create a file with identical bytes directly on underlying storage.
+	if err := os.WriteFile(diskPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := b.HeadObject(ctx, "mp", "a.txt")
+	if err != nil {
+		t.Fatalf("HeadObject after external recreate: %v", err)
+	}
+	if head.Metadata["X-Amz-Meta-Secret"] != "" {
+		t.Fatalf("stale X-Amz-Meta-Secret resurrected after external delete+recreate: %q", head.Metadata["X-Amz-Meta-Secret"])
+	}
+}
+
+func TestS3ManagedServerShutdownCompactsAndStopsWorkers(t *testing.T) {
+	ctx := context.Background()
+	_, _ = setupMultipartBackend(t)
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	backupMount := "/" + sanitizeTestName(t.Name()) + "_shutdown"
+	backupRoot := mountLocalStorage(t, "Local", backupMount, true)
+
+	prevMetaCfg := conf.Conf.S3.MetaBackup
+	conf.Conf.S3.MetaBackup = conf.S3MetaBackup{
+		Enable:          true,
+		Path:            backupMount + "/store",
+		DebounceSeconds: 60,
+		MaxIntervalSec:  600,
+		AutoRestore:     false,
+		CompactDeltas:   32,
+	}
+	t.Cleanup(func() {
+		conf.Conf.S3.MetaBackup = prevMetaCfg
+	})
+
+	if _, err := NewManagedServer(ctx); err != nil {
+		t.Fatalf("NewManagedServer: %v", err)
+	}
+	managedBackendsMu.Lock()
+	b := managedBackends[len(managedBackends)-1]
+	managedBackendsMu.Unlock()
+
+	if _, err := b.PutObject(ctx, "mp", "shut.txt", map[string]string{"X-Amz-Meta-S": "1"}, strings.NewReader("shutdown-test"), 13); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	storeDir := filepath.Join(backupRoot, "store")
+	if len(listDiskStoreFiles(t, storeDir, "delta-")) != 1 {
+		t.Fatalf("expected 1 delta before Shutdown, got %v", listDiskStoreFiles(t, storeDir, "delta-"))
+	}
+
+	shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	Shutdown(shutCtx)
+
+	if snaps := listDiskStoreFiles(t, storeDir, "snapshot-"); len(snaps) != 1 {
+		t.Fatalf("expected Shutdown to compact uncompacted deltas into 1 snapshot, got %v", snaps)
+	}
+	if deltas := listDiskStoreFiles(t, storeDir, "delta-"); len(deltas) != 0 {
+		t.Fatalf("expected 0 deltas after Shutdown compaction, got %v", deltas)
 	}
 }

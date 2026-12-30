@@ -435,3 +435,44 @@ func TestS3AuthSubpathPrefixSigV4AndMalformedCopySource(t *testing.T) {
 		}
 	}
 }
+
+func TestS3RateLimiterPruneAndConfigCache(t *testing.T) {
+	resetS3AuthSettings(t)
+	setupTwoBuckets(t)
+
+	store := newS3RateLimiterStore()
+	_ = store.allow("AK1", 10)
+	_ = store.allow("AK2", 10)
+	_ = store.allow("AK3", 10)
+	store.prune(map[string]conf.S3AccessKey{"AK2": {AccessKeyID: "AK2"}})
+	if len(store.limiters) != 1 || store.limiters["AK2"] == nil {
+		t.Fatalf("expected only AK2 to remain after prune, got %#v", store.limiters)
+	}
+
+	// parseDBAccessKeys cache returns defensive copies and updates on raw change.
+	saveAccessKeysSetting(t, []conf.S3AccessKey{{
+		Name: "k1", AccessKeyID: "AKCACHE1", SecretAccessKey: "SKCACHE1", Buckets: []string{"bucket-a"},
+	}})
+	k1, state, err := resolveAccessKeys()
+	if err != nil || state != s3AuthConfigured || len(k1["AKCACHE1"].Buckets) != 1 {
+		t.Fatalf("resolveAccessKeys = (%+v, %v, %v)", k1, state, err)
+	}
+	// Mutate returned slice and ensure subsequent call still sees clean data.
+	bSlice := k1["AKCACHE1"].Buckets
+	bSlice[0] = "tampered"
+	k2, _, err := resolveAccessKeys()
+	if err != nil || k2["AKCACHE1"].Buckets[0] != "bucket-a" {
+		t.Fatalf("expected defensive copy from cache, got %+v (err=%v)", k2, err)
+	}
+
+	// getAndParseBuckets cache returns defensive copies and updates on raw change.
+	bkts1, err := getAndParseBuckets()
+	if err != nil || len(bkts1) != 2 {
+		t.Fatalf("getAndParseBuckets = (%+v, %v)", bkts1, err)
+	}
+	bkts1[0].Name = "tampered"
+	bkts2, err := getAndParseBuckets()
+	if err != nil || bkts2[0].Name != "bucket-a" {
+		t.Fatalf("expected defensive copy from buckets cache, got %+v (err=%v)", bkts2, err)
+	}
+}

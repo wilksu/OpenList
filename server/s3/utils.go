@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
@@ -32,10 +34,38 @@ func mapBackendError(err error) error {
 
 const emptyObjectName = "ThisIsAnEmptyFolderInTheS3Bucket"
 
+// jsonSliceCache caches a JSON-unmarshaled slice keyed by the exact raw JSON
+// setting string so dynamic DB settings hot-reload on change without repeating
+// json.Unmarshal on every HTTP request.
+type jsonSliceCache[T any] struct {
+	mu    sync.RWMutex
+	valid bool
+	raw   string
+	items []T
+}
+
+func (c *jsonSliceCache[T]) parse(raw string) ([]T, error) {
+	c.mu.RLock()
+	if c.valid && c.raw == raw {
+		out := slices.Clone(c.items)
+		c.mu.RUnlock()
+		return out, nil
+	}
+	c.mu.RUnlock()
+	var parsed []T
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.valid, c.raw, c.items = true, raw, slices.Clone(parsed)
+	c.mu.Unlock()
+	return parsed, nil
+}
+
+var bucketsJSONCache jsonSliceCache[Bucket]
+
 func getAndParseBuckets() ([]Bucket, error) {
-	var res []Bucket
-	err := json.Unmarshal([]byte(setting.GetStr(conf.S3Buckets)), &res)
-	return res, err
+	return bucketsJSONCache.parse(setting.GetStr(conf.S3Buckets))
 }
 
 func getBucketByName(name string) (Bucket, error) {
@@ -59,7 +89,16 @@ func withNearestMeta(ctx context.Context, fp string) context.Context {
 func ensureParentDir(ctx context.Context, dir string) error {
 	if _, err := fs.Get(ctx, dir, &fs.GetArgs{NoLog: true}); err != nil {
 		if errs.IsObjectNotFound(err) {
-			return fs.MakeDir(ctx, dir)
+			if mkErr := fs.MakeDir(ctx, dir); mkErr != nil {
+				if errs.IsObjectAlreadyExists(mkErr) {
+					return nil
+				}
+				if _, gerr := fs.Get(ctx, dir, &fs.GetArgs{NoLog: true}); gerr == nil {
+					return nil
+				}
+				return mkErr
+			}
+			return nil
 		}
 		return err
 	}

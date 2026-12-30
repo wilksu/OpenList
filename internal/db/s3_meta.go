@@ -86,12 +86,20 @@ func UpsertS3ObjectMeta(meta *model.S3ObjectMeta) error {
 	}).Create(meta).Error)
 }
 
+// DeleteS3ObjectMetaCount removes persisted S3 metadata for an exact path and
+// returns the number of deleted rows.
+func DeleteS3ObjectMetaCount(path string) (int64, error) {
+	if db == nil {
+		return 0, nil
+	}
+	res := db.Where("path_hash = ? AND path = ?", model.HashS3ObjectPath(path), path).Delete(&model.S3ObjectMeta{})
+	return res.RowsAffected, errors.WithStack(res.Error)
+}
+
 // DeleteS3ObjectMeta removes persisted S3 metadata for an exact path.
 func DeleteS3ObjectMeta(path string) error {
-	if db == nil {
-		return nil
-	}
-	return errors.WithStack(db.Where("path_hash = ? AND path = ?", model.HashS3ObjectPath(path), path).Delete(&model.S3ObjectMeta{}).Error)
+	_, err := DeleteS3ObjectMetaCount(path)
+	return err
 }
 
 // ListAllS3ObjectMeta returns all persisted S3 object metadata ordered by Path ASC.

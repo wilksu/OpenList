@@ -19,6 +19,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/server"
 	"github.com/OpenListTeam/OpenList/v4/server/middlewares"
+	"github.com/OpenListTeam/OpenList/v4/server/s3"
 	"github.com/OpenListTeam/sftpd-openlist"
 	ftpserver "github.com/fclairamb/ftpserverlib"
 	"github.com/gin-gonic/gin"
@@ -358,6 +359,7 @@ func Shutdown(timeout time.Duration) {
 		}()
 	}
 	wg.Wait()
+	s3.Shutdown(ctx)
 	utils.Log.Println("Server exit")
 	running = false
 }

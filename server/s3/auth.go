@@ -2,7 +2,6 @@ package s3
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"math"
@@ -122,8 +121,8 @@ func resolveAccessKeys() (map[string]conf.S3AccessKey, s3AuthConfigState, error)
 
 	if raw := strings.TrimSpace(setting.GetStr(conf.S3AccessKeys)); raw != "" && raw != "[]" {
 		hasAnyConfig = true
-		var dbKeys []conf.S3AccessKey
-		if err := json.Unmarshal([]byte(raw), &dbKeys); err != nil {
+		dbKeys, err := parseDBAccessKeys(raw)
+		if err != nil {
 			return nil, s3AuthInvalid, fmt.Errorf("failed to parse %s: %w", conf.S3AccessKeys, err)
 		}
 		if err := processList(conf.S3AccessKeys, dbKeys); err != nil {
@@ -155,6 +154,12 @@ func resolveAccessKeys() (map[string]conf.S3AccessKey, s3AuthConfigState, error)
 	return keys, s3AuthConfigured, nil
 }
 
+var dbAccessKeysCache jsonSliceCache[conf.S3AccessKey]
+
+func parseDBAccessKeys(raw string) ([]conf.S3AccessKey, error) {
+	return dbAccessKeysCache.parse(raw)
+}
+
 type s3RateLimiterEntry struct {
 	rate    float64
 	limiter *rate.Limiter
@@ -168,6 +173,19 @@ type s3RateLimiterStore struct {
 func newS3RateLimiterStore() *s3RateLimiterStore {
 	return &s3RateLimiterStore{
 		limiters: make(map[string]*s3RateLimiterEntry),
+	}
+}
+
+func (s *s3RateLimiterStore) prune(activeKeys map[string]conf.S3AccessKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.limiters) <= len(activeKeys) {
+		return
+	}
+	for ak := range s.limiters {
+		if _, ok := activeKeys[ak]; !ok {
+			delete(s.limiters, ak)
+		}
 	}
 }
 
@@ -306,6 +324,7 @@ func s3AuthPolicyMiddleware(next http.Handler, pathPrefix string) http.Handler {
 		keys, authState, authErr := resolveAccessKeys()
 		switch authState {
 		case s3AuthUnconfigured:
+			limiters.prune(nil)
 			forward(r)
 			return
 		case s3AuthInvalid:
@@ -313,6 +332,7 @@ func s3AuthPolicyMiddleware(next http.Handler, pathPrefix string) http.Handler {
 			writeS3AccessDenied(w, r, "Access Denied: invalid S3 authentication configuration")
 			return
 		}
+		limiters.prune(keys)
 
 		var matchedKey *conf.S3AccessKey
 		lookup := func(accessKey string) (string, bool) {

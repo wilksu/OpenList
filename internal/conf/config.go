@@ -98,6 +98,7 @@ type S3MetaBackup struct {
 	DebounceSeconds int    `json:"debounce_seconds" env:"DEBOUNCE_SECONDS"`
 	MaxIntervalSec  int    `json:"max_interval_sec" env:"MAX_INTERVAL_SEC"`
 	AutoRestore     bool   `json:"auto_restore" env:"AUTO_RESTORE"`
+	CompactDeltas   int    `json:"compact_deltas" env:"COMPACT_DELTAS"`
 }
 
 type S3 struct {
@@ -266,6 +267,7 @@ func DefaultConfig(dataDir string) *Config {
 				DebounceSeconds: 60,
 				MaxIntervalSec:  600,
 				AutoRestore:     true,
+				CompactDeltas:   32,
 			},
 		},
 		FTP: FTP{

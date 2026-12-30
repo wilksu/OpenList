@@ -206,7 +206,41 @@ func validateS3Request(r *http.Request) *s3GuardErr {
 		}
 	}
 	if rule.extra != nil {
-		return rule.extra(r, q)
+		if gErr := rule.extra(r, q); gErr != nil {
+			return gErr
+		}
+	}
+	return validateStreamingPayloadHeaders(r, rule.name)
+}
+
+func validateStreamingPayloadHeaders(r *http.Request, opName string) *s3GuardErr {
+	shaVals := r.Header.Values("X-Amz-Content-Sha256")
+	if len(shaVals) > 1 {
+		return errInvalidArg("Duplicate X-Amz-Content-Sha256 header")
+	}
+	sha := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
+	upperSHA := strings.ToUpper(sha)
+	isStreamingSHA := strings.HasPrefix(upperSHA, "STREAMING-")
+	hasAWSChunkedEnc := hasContentEncodingToken(r.Header, "aws-chunked")
+
+	if !isStreamingSHA && !hasAWSChunkedEnc {
+		return nil
+	}
+
+	isValidUploadOp := (opName == "PutObject" || opName == "UploadPart") && !hasHeader(r.Header, "X-Amz-Copy-Source")
+	if !isValidUploadOp {
+		return errInvalidArg("Streaming payload is only valid on PutObject and UploadPart")
+	}
+
+	if isStreamingSHA && !isSupportedStreamingSHA(sha) {
+		return errNotImpl("Unsupported streaming payload algorithm: " + sha)
+	}
+
+	if !hasHeader(r.Header, "X-Amz-Decoded-Content-Length") {
+		return errInvalidArg("Missing X-Amz-Decoded-Content-Length for streaming payload")
+	}
+	if gErr := validateDecodedContentLength(r.Header); gErr != nil {
+		return gErr
 	}
 	return nil
 }

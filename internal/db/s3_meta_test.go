@@ -124,9 +124,14 @@ func TestS3ObjectMetaCRUDAndReplaceAll(t *testing.T) {
 		t.Fatalf("ListAllS3ObjectMeta = (%+v, %v)", all, err)
 	}
 
-	// Delete exact path.
-	if err := DeleteS3ObjectMeta("/thunder/a.txt"); err != nil {
-		t.Fatal(err)
+	// Delete exact path and verify DeleteS3ObjectMetaCount.
+	deleted, err := DeleteS3ObjectMetaCount("/thunder/a.txt")
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteS3ObjectMetaCount existing = (%d, %v), want (1, nil)", deleted, err)
+	}
+	deletedAgain, err := DeleteS3ObjectMetaCount("/thunder/a.txt")
+	if err != nil || deletedAgain != 0 {
+		t.Fatalf("DeleteS3ObjectMetaCount missing = (%d, %v), want (0, nil)", deletedAgain, err)
 	}
 	if _, err := GetS3ObjectMeta("/thunder/a.txt"); err == nil {
 		t.Fatal("expected deleted record to be missing")

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -147,6 +148,13 @@ func (b *s3Backend) UploadPart(ctx context.Context, bucket, object string, uploa
 	// etag costs no extra pass over the data.
 	n, err := utils.CopyWithBuffer(io.MultiWriter(f, hash), io.LimitReader(body, contentLength))
 	if err != nil {
+		var s3Err gofakes3.Error
+		if errors.As(err, &s3Err) {
+			return "", s3Err
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return "", gofakes3.ErrIncompleteBody
+		}
 		return "", fmt.Errorf("write part %d: %w", partNumber, err)
 	}
 	if err := f.Close(); err != nil {
@@ -305,10 +313,10 @@ func (b *s3Backend) AbortMultipartUpload(ctx context.Context, bucket, object str
 // Missing uploads are ignored to keep abort/complete idempotent. If a
 // CompleteMultipartUpload is currently reading from the part files, directory
 // removal is deferred until completion closes its reader.
-func (b *s3Backend) removeUpload(uploadID gofakes3.UploadID) {
+func (b *s3Backend) removeUpload(uploadID gofakes3.UploadID) bool {
 	val, ok := b.uploads.LoadAndDelete(uploadID)
 	if !ok {
-		return
+		return false
 	}
 	state := val.(*multipartState)
 	state.mu.Lock()
@@ -322,6 +330,7 @@ func (b *s3Backend) removeUpload(uploadID gofakes3.UploadID) {
 			log.Warnf("s3 multipart: failed to clean up %s: %v", dir, err)
 		}
 	}
+	return true
 }
 
 // md5Bytes returns the raw 16-byte MD5 digest of the part.
@@ -398,8 +407,14 @@ func (b *s3Backend) reapExpired(now time.Time, ttl time.Duration) {
 		if !expired {
 			return true
 		}
-		b.removeUpload(key.(gofakes3.UploadID))
-		log.Infof("s3 multipart: reaped abandoned upload %s (%s/%s)", key, state.bucket, state.object)
+		uploadID := key.(gofakes3.UploadID)
+		if !b.removeUpload(uploadID) {
+			return true
+		}
+		if b.onReapUpload != nil {
+			b.onReapUpload(state.bucket, state.object, uploadID)
+		}
+		log.Infof("s3 multipart: reaped abandoned upload %s (%s/%s)", uploadID, state.bucket, state.object)
 		return true
 	})
 }

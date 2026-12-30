@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
@@ -15,6 +14,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	log "github.com/sirupsen/logrus"
+	"time"
 )
 
 var persistableMetaKeys = map[string]struct{}{
@@ -43,6 +43,9 @@ func filterStoredMetadata(meta map[string]string) map[string]string {
 		trimmed := strings.TrimSpace(k)
 		lk := strings.ToLower(trimmed)
 		if strings.HasPrefix(lk, "x-amz-meta-") {
+			if lk == "x-amz-meta-gcid" {
+				continue
+			}
 			filtered[http.CanonicalHeaderKey(trimmed)] = v
 			continue
 		}
@@ -168,6 +171,9 @@ func resolveObjectMetaFull(fp string, obj model.Obj, preloaded *model.S3ObjectMe
 		}
 		return etag, md5Hex, decodeMetadata(rec.MetadataJSON)
 	}
+	if rec != nil && fp != "" {
+		_ = db.DeleteS3ObjectMeta(fp)
+	}
 	etag = fallbackETag(obj)
 	if etag != "" {
 		md5Hex = strings.Trim(etag, "\"")
@@ -188,67 +194,47 @@ var upsertS3ObjectMetaFn = db.UpsertS3ObjectMeta
 
 func (b *s3Backend) persistObjectMeta(ctx context.Context, fp, etag, md5Hex string, meta map[string]string, fallbackSize int64) error {
 	getCtx := withNearestMeta(ctx, fp)
-	size := fallbackSize
-	var remoteHash string
-	var remoteModTime int64
-
-	var storedObj model.Obj
-	if storage, actualPath, err := op.GetStorageAndActualPath(fp); err == nil {
-		// Pass excludeTempObj=true so cached drivers that insert a hashless
-		// model.Temp placeholder after Put refresh and return the real object
-		// with its remote hash (e.g., Thunder GCID) and true ModTime.
-		if obj, err := op.Get(getCtx, storage, actualPath, true); err == nil && obj != nil && !model.ObjHasMask(obj, model.Temp) {
-			storedObj = obj
-		}
+	var obj model.Obj
+	if s, ap, err := op.GetStorageAndActualPath(fp); err == nil && s != nil {
+		obj, _ = op.Get(getCtx, s, ap, true)
 	}
-	if storedObj == nil {
-		if obj, err := fs.Get(getCtx, fp, &fs.GetArgs{}); err == nil && obj != nil && !model.ObjHasMask(obj, model.Temp) {
-			storedObj = obj
-		}
-	}
-	if storedObj != nil {
-		size = storedObj.GetSize()
-		remoteHash = extractRemoteHash(storedObj)
-		if !storedObj.ModTime().IsZero() {
-			remoteModTime = storedObj.ModTime().UnixNano()
-		}
+	if obj == nil || model.ObjHasMask(obj, model.Temp) {
+		obj, _ = fs.Get(getCtx, fp, &fs.GetArgs{NoLog: true})
 	}
 	rec := &model.S3ObjectMeta{
-		Path:          fp,
-		ETag:          etag,
-		MD5:           strings.ToLower(strings.TrimSpace(md5Hex)),
-		MetadataJSON:  encodeMetadata(meta),
-		Size:          size,
-		RemoteHash:    remoteHash,
-		RemoteModTime: remoteModTime,
-		UpdatedAt:     time.Now().UTC(),
+		Path: fp, ETag: etag, MD5: strings.ToLower(strings.TrimSpace(md5Hex)),
+		MetadataJSON: encodeMetadata(meta), Size: fallbackSize, UpdatedAt: time.Now().UTC(),
 	}
+	if obj != nil && !model.ObjHasMask(obj, model.Temp) {
+		rec.Size, rec.RemoteHash = obj.GetSize(), extractRemoteHash(obj)
+		if mt := obj.ModTime(); !mt.IsZero() {
+			rec.RemoteModTime = mt.UnixNano()
+		}
+	}
+	var err error
 	if b != nil && b.metaBackup != nil {
-		b.metaBackup.RLockMetaOp()
-		defer b.metaBackup.RUnlockMetaOp()
+		rc := modelToRecord(*rec)
+		err = b.metaBackup.ApplyAndCommit(ctx, s3MetaDeltaOp{Op: s3MetaOpPut, Path: fp, Record: &rc}, func() (bool, error) { return true, upsertS3ObjectMetaFn(rec) })
+	} else {
+		err = upsertS3ObjectMetaFn(rec)
 	}
-	if err := upsertS3ObjectMetaFn(rec); err != nil {
-		log.Warnf("s3 meta: failed to persist metadata for %s: %v", fp, err)
-		return err
+	if err == nil {
+		b.notifyMetaChanged()
 	}
-	if b != nil && b.metaBackup != nil {
-		b.metaBackup.ClearDeletedPath(fp)
-	}
-	b.notifyMetaChanged()
-	return nil
+	return err
 }
 
-func (b *s3Backend) deleteObjectMeta(fp string) {
+func (b *s3Backend) deleteObjectMeta(ctx context.Context, fp string) error {
+	var err error
 	if b != nil && b.metaBackup != nil {
-		b.metaBackup.RLockMetaOp()
-		defer b.metaBackup.RUnlockMetaOp()
-		b.metaBackup.RecordDeletedPath(fp)
+		err = b.metaBackup.ApplyAndCommit(ctx, s3MetaDeltaOp{Op: s3MetaOpDelete, Path: fp}, func() (bool, error) { n, e := db.DeleteS3ObjectMetaCount(fp); return n > 0, e })
+	} else {
+		_, err = db.DeleteS3ObjectMetaCount(fp)
 	}
-	if err := db.DeleteS3ObjectMeta(fp); err != nil {
-		log.Warnf("s3 meta: failed to delete metadata for %s: %v", fp, err)
-		return
+	if err == nil {
+		b.notifyMetaChanged()
 	}
-	b.notifyMetaChanged()
+	return err
 }
 
 func (b *s3Backend) notifyMetaChanged() {

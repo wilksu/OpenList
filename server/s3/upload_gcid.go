@@ -16,9 +16,9 @@ import (
 )
 
 // maxInMemoryGCIDStageBytes caps in-memory staging for single-shot PutObject
-// requests that carry a client-supplied X-Amz-Meta-Gcid header; larger bodies
-// spill to a private temporary file in conf.Conf.TempDir and are removed after
-// the upload completes.
+// requests (GCID verification and aws-chunked payload verification); larger
+// bodies spill to a private temporary file in conf.Conf.TempDir and are removed
+// when stagedUpload.Close() is called.
 var maxInMemoryGCIDStageBytes int64 = 4 << 20
 
 type memReadAtSeekerCloser struct {
@@ -58,15 +58,50 @@ func (s *stagedUpload) Close() error {
 	return firstErr
 }
 
+// stageStreamToFile drains up to declaredSize+1 bytes from input into a
+// seekable memory buffer (<= maxInMemoryGCIDStageBytes) or a TempDir file.
+func stageStreamToFile(input io.Reader, declaredSize int64, extraWriters ...io.Writer) (*stagedUpload, error) {
+	var buf bytes.Buffer
+	staged, primary := &stagedUpload{}, io.Writer(&buf)
+	if declaredSize > maxInMemoryGCIDStageBytes {
+		tmpDir := ""
+		if conf.Conf != nil && conf.Conf.TempDir != "" {
+			if err := os.MkdirAll(conf.Conf.TempDir, 0o700); err == nil {
+				tmpDir = conf.Conf.TempDir
+			}
+		}
+		f, err := os.CreateTemp(tmpDir, "s3-stage-*")
+		if err != nil {
+			return nil, err
+		}
+		staged.file, staged.tempPath, primary = f, f.Name(), f
+	}
+	written, err := int64(0), error(nil)
+	if input != nil {
+		written, err = utils.CopyWithBuffer(io.MultiWriter(append([]io.Writer{primary}, extraWriters...)...), io.LimitReader(input, declaredSize+1))
+	}
+	if err == nil && written != declaredSize {
+		err = gofakes3.ErrIncompleteBody
+	}
+	if err != nil {
+		_ = staged.Close()
+		return nil, err
+	}
+	if f, ok := staged.file.(*os.File); !ok {
+		staged.file = memReadAtSeekerCloser{bytes.NewReader(buf.Bytes())}
+	} else if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = staged.Close()
+		return nil, err
+	}
+	return staged, nil
+}
+
 func parseValidHexHash(raw string, expectedLen int) string {
 	s := strings.TrimSpace(raw)
-	if len(s) != expectedLen {
-		return ""
+	if _, err := hex.DecodeString(s); err == nil && len(s) == expectedLen {
+		return strings.ToLower(s)
 	}
-	if _, err := hex.DecodeString(s); err != nil {
-		return ""
-	}
-	return strings.ToLower(s)
+	return ""
 }
 
 func extractSuppliedGCID(meta map[string]string, size int64) string {
@@ -76,109 +111,39 @@ func extractSuppliedGCID(meta map[string]string, size int64) string {
 	return parseValidHexHash(getMetaValueCaseInsensitive(meta, "X-Amz-Meta-Gcid"), hash_extend.GCID.Width)
 }
 
-// stageAndVerifyPutBody drains input once into a seekable staging buffer (or
-// temporary file for larger bodies) while computing both MD5 and GCID. It
-// rejects mismatched GCIDs BEFORE any target storage mutation occurs so failed
-// overwrites never disturb or delete the existing object.
+// stageAndVerifyPutBody stages input and verifies its GCID before storage mutation.
 func stageAndVerifyPutBody(input io.Reader, declaredSize int64, expectedGCID string) (*stagedUpload, error) {
-	md5Hasher := md5.New()
-	gcidHasher := hash_extend.NewGcid(declaredSize)
-
-	var (
-		memBuf   *bytes.Buffer
-		tmpFile  *os.File
-		tmpPath  string
-		stageDst io.Writer
-	)
-	if declaredSize <= maxInMemoryGCIDStageBytes {
-		memBuf = bytes.NewBuffer(make([]byte, 0, declaredSize))
-		stageDst = memBuf
-	} else {
-		tmpDir := ""
-		if conf.Conf != nil && conf.Conf.TempDir != "" {
-			if err := os.MkdirAll(conf.Conf.TempDir, 0o700); err == nil {
-				tmpDir = conf.Conf.TempDir
-			}
-		}
-		f, err := os.CreateTemp(tmpDir, "s3-gcid-stage-*")
-		if err != nil {
-			return nil, err
-		}
-		tmpFile = f
-		tmpPath = f.Name()
-		stageDst = f
+	md5H, gcidH := md5.New(), hash_extend.NewGcid(declaredSize)
+	staged, err := stageStreamToFile(input, declaredSize, md5H, gcidH)
+	if err != nil {
+		return nil, err
 	}
-
-	cleanupTmp := func() {
-		if tmpFile != nil {
-			_ = tmpFile.Close()
-			tmpFile = nil
-		}
-		if tmpPath != "" {
-			_ = os.Remove(tmpPath)
-			tmpPath = ""
-		}
-	}
-
-	var written int64
-	if input != nil {
-		var err error
-		written, err = utils.CopyWithBuffer(io.MultiWriter(md5Hasher, gcidHasher, stageDst), io.LimitReader(input, declaredSize+1))
-		if err != nil {
-			cleanupTmp()
-			return nil, err
-		}
-	}
-	if written != declaredSize {
-		cleanupTmp()
-		return nil, gofakes3.ErrIncompleteBody
-	}
-
-	actualGCID := hex.EncodeToString(gcidHasher.Sum(nil))
-	if !strings.EqualFold(actualGCID, expectedGCID) {
-		cleanupTmp()
+	computed := hex.EncodeToString(gcidH.Sum(nil))
+	if !strings.EqualFold(computed, strings.TrimSpace(expectedGCID)) {
+		_ = staged.Close()
 		return nil, gofakes3.ErrBadDigest
 	}
-
-	var stagedFile model.File
-	if tmpFile != nil {
-		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-			cleanupTmp()
-			return nil, err
-		}
-		stagedFile = tmpFile
-	} else {
-		stagedFile = memReadAtSeekerCloser{Reader: bytes.NewReader(memBuf.Bytes())}
-	}
-
-	return &stagedUpload{
-		file:     stagedFile,
-		md5Hex:   hex.EncodeToString(md5Hasher.Sum(nil)),
-		gcid:     strings.ToLower(actualGCID),
-		tempPath: tmpPath,
-	}, nil
+	staged.md5Hex, staged.gcid = hex.EncodeToString(md5H.Sum(nil)), computed
+	return staged, nil
 }
 
-// verifyMultipartGCID computes the true GCID directly over the seekable
-// assembled part files without creating another temporary file, rewinds the
-// reader to offset 0, and returns ErrBadDigest if it disagrees with expectedGCID.
+// verifyMultipartGCID seeks combined to 0, streams through hash_extend.NewGcid(total),
+// verifies written == total (else gofakes3.ErrIncompleteBody), seeks back to 0,
+// and compares against expectedGCID (else gofakes3.ErrBadDigest).
 func verifyMultipartGCID(combined *multiPartFile, total int64, expectedGCID string) error {
 	if _, err := combined.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	h := hash_extend.NewGcid(total)
-	written, err := utils.CopyWithBuffer(h, combined)
-	if err != nil {
+	gcidH := hash_extend.NewGcid(total)
+	if written, err := utils.CopyWithBuffer(gcidH, combined); err != nil {
 		return err
-	}
-	if written != total {
+	} else if written != total {
 		return gofakes3.ErrIncompleteBody
 	}
 	if _, err := combined.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	actualGCID := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(actualGCID, expectedGCID) {
+	if !strings.EqualFold(hex.EncodeToString(gcidH.Sum(nil)), strings.TrimSpace(expectedGCID)) {
 		return gofakes3.ErrBadDigest
 	}
 	return nil
