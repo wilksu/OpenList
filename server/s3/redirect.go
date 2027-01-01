@@ -3,7 +3,6 @@
 package s3
 
 import (
-	"context"
 	"net/http"
 	"path"
 	"strings"
@@ -11,37 +10,37 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
-	"github.com/OpenListTeam/gofakes3/signature"
 )
 
-func redirectHandler(next http.Handler, authPairs map[string]string) http.Handler {
+func redirectHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if u, ok := directObjectURL(r, authPairs); ok {
+		if conf.Conf != nil && conf.Conf.S3.DisableRedirect {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if u, ok := directObjectURL(r); ok {
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate")
 			w.Header().Set("Location", u)
 			w.WriteHeader(http.StatusFound)
 			return
 		}
-		if u, ok := directUploadURL(r, authPairs); ok {
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			w.Header().Set("Location", u)
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusTemporaryRedirect)
-			return
-		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool) {
-	if r.Method != http.MethodGet {
-		return "", false
-	}
-	if hasNonObjectQuery(r) || !s3RequestAuthorized(r, authPairs) {
+func hasConditionalReadHeader(h http.Header) bool {
+	return hasHeader(h, "If-Match") ||
+		hasHeader(h, "If-None-Match") ||
+		hasHeader(h, "If-Modified-Since") ||
+		hasHeader(h, "If-Unmodified-Since") ||
+		hasHeader(h, "If-Range")
+}
+
+func directObjectURL(r *http.Request) (string, bool) {
+	if r.Method != http.MethodGet || hasNonObjectQuery(r) || hasConditionalReadHeader(r.Header) {
 		return "", false
 	}
 	bucketName, objectName, ok := parseObjectPath(r.URL.Path)
@@ -52,9 +51,14 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	if err != nil {
 		return "", false
 	}
-	reqPath := path.Join(bucket.Path, objectName)
-	meta, _ := op.GetNearestMeta(reqPath)
-	ctx := context.WithValue(r.Context(), conf.MetaKey, meta)
+	if key := s3AccessKeyFromContext(r.Context()); !allowsBucket(key, bucketName) {
+		return "", false
+	}
+	reqPath, err := resolveBucketObjectPath(bucket.Path, objectName)
+	if err != nil {
+		return "", false
+	}
+	ctx := withNearestMeta(r.Context(), reqPath)
 	storage, err := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
 	if err != nil || common.ShouldProxy(storage, path.Base(reqPath)) {
 		return "", false
@@ -74,60 +78,6 @@ func directObjectURL(r *http.Request, authPairs map[string]string) (string, bool
 	return link.URL, true
 }
 
-func directUploadURL(r *http.Request, authPairs map[string]string) (string, bool) {
-	if r.Method != http.MethodPut || r.ContentLength < 0 {
-		return "", false
-	}
-	if hasNonObjectQuery(r) || !s3RequestAuthorized(r, authPairs) {
-		return "", false
-	}
-	if r.Header.Get("X-Amz-Copy-Source") != "" ||
-		r.Header.Get("X-Amz-Content-Sha256") == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
-		return "", false
-	}
-	bucketName, objectName, ok := parseObjectPath(r.URL.Path)
-	if !ok || strings.HasSuffix(objectName, "/") {
-		return "", false
-	}
-	bucket, err := getBucketByName(bucketName)
-	if err != nil {
-		return "", false
-	}
-	reqPath := path.Join(bucket.Path, objectName)
-	storage, dstDirActualPath, err := op.GetStorageAndActualPath(path.Dir(reqPath))
-	if err != nil || storage.Config().NoUpload {
-		return "", false
-	}
-	info, err := op.GetDirectUploadInfo(r.Context(), "HttpDirect", storage, dstDirActualPath, path.Base(reqPath), r.ContentLength, true)
-	if err != nil {
-		return "", false
-	}
-	httpInfo, ok := asHTTPDirectUploadInfo(info)
-	if !ok {
-		return "", false
-	}
-	method := httpInfo.Method
-	if method == "" {
-		method = http.MethodPut
-	}
-	if !strings.EqualFold(method, http.MethodPut) || httpInfo.UploadURL == "" ||
-		httpInfo.ChunkSize > 0 || len(httpInfo.Headers) > 0 {
-		return "", false
-	}
-	return httpInfo.UploadURL, true
-}
-
-func asHTTPDirectUploadInfo(info any) (*model.HttpDirectUploadInfo, bool) {
-	switch v := info.(type) {
-	case *model.HttpDirectUploadInfo:
-		return v, v != nil
-	case model.HttpDirectUploadInfo:
-		return &v, true
-	default:
-		return nil, false
-	}
-}
-
 func parseObjectPath(rawPath string) (bucket, object string, ok bool) {
 	parts := strings.SplitN(strings.TrimPrefix(rawPath, "/"), "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
@@ -137,14 +87,17 @@ func parseObjectPath(rawPath string) (bucket, object string, ok bool) {
 }
 
 // hasNonObjectQuery reports whether the request carries a query parameter that
-// makes gofakes3 route it to a sub-resource handler instead of plain object
-// download (see gofakes3 routing.go). Only those keys force server-side
-// handling; every other query parameter (response-content-disposition,
-// response-content-type, etc.) is irrelevant to route selection and must not
-// block a direct redirect.
+// requires server-side handling instead of a plain direct-link redirect: either
+// gofakes3 sub-resource routing keys (see gofakes3 routing.go) or GetObject
+// response-* header overrides (which gofakes3 applies on the proxied response).
 func hasNonObjectQuery(r *http.Request) bool {
 	query := r.URL.Query()
-	for _, key := range []string{"uploadId", "uploads", "versioning", "versions", "location"} {
+	for _, key := range []string{
+		"uploadId", "uploads", "versioning", "versions", "location",
+		"response-content-type", "response-content-language",
+		"response-expires", "response-cache-control",
+		"response-content-disposition", "response-content-encoding",
+	} {
 		if _, ok := query[key]; ok {
 			return true
 		}
@@ -153,24 +106,4 @@ func hasNonObjectQuery(r *http.Request) bool {
 		return true
 	}
 	return false
-}
-
-func s3RequestAuthorized(r *http.Request, authPairs map[string]string) bool {
-	if len(authPairs) == 0 {
-		return true
-	}
-	// Verify against the keys this server was configured with. V4SignVerify and
-	// V2SignVerify read the signature package's process-wide key store, which
-	// gofakes3 never writes (keys are kept per instance), so they always
-	// returned InvalidAccessKeyId and the 302/307 direct-transfer redirects
-	// never ran. Same V4-then-V2 order the auth middleware uses.
-	lookup := func(accessKey string) (string, bool) {
-		secret, ok := authPairs[accessKey]
-		return secret, ok
-	}
-	result := signature.V4SignVerifyWithLookup(r, lookup)
-	if result == signature.ErrUnsupportAlgorithm {
-		result = signature.V2SignVerifyWithLookup(r, lookup)
-	}
-	return result == signature.ErrNone
 }

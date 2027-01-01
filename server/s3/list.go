@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/gofakes3"
 	log "github.com/sirupsen/logrus"
@@ -111,13 +113,14 @@ func (b *s3Backend) walkPage(
 		return false, err
 	}
 
-	// workaround as s3 can't have empty files in directories, useful in deletions
 	if len(dirEntries) == 0 {
+		if conf.Conf == nil || !conf.Conf.S3.EmptyDirMarker {
+			return true, nil
+		}
 		if !strings.HasPrefix(emptyObjectName, name) {
 			return true, nil
 		}
 		item := &gofakes3.Content{
-			// Key:          gofakes3.URLEncode(path.Join(fdPath, emptyObjectName)),
 			Key:          path.Join(fdPath, emptyObjectName),
 			LastModified: gofakes3.NewContentTime(time.Now()),
 			ETag:         getFileHash(nil), // No entry, so no hash
@@ -136,6 +139,23 @@ func (b *s3Backend) walkPage(
 	sort.Slice(dirEntries, func(i, j int) bool {
 		return listSortKey(dirEntries[i]) < listSortKey(dirEntries[j])
 	})
+
+	filePaths := make([]string, 0, len(dirEntries))
+	for _, entry := range dirEntries {
+		if entry.IsDir() {
+			continue
+		}
+		object := entry.GetName()
+		if !strings.HasPrefix(object, name) {
+			continue
+		}
+		filePaths = append(filePaths, path.Join(bucket, fdPath, object))
+	}
+	metaByPath, err := db.GetS3ObjectMetaByPaths(filePaths)
+	if err != nil {
+		log.Warnf("s3 list: failed to batch load metadata under %s: %v", fp, err)
+		metaByPath = nil
+	}
 
 	for _, entry := range dirEntries {
 		object := entry.GetName()
@@ -167,11 +187,18 @@ func (b *s3Backend) walkPage(
 				return keepGoing, err
 			}
 		} else {
+			fullPath := path.Join(bucket, objectPath)
+			var preloaded *model.S3ObjectMeta
+			preloadedKnown := metaByPath != nil
+			if preloadedKnown {
+				preloaded = metaByPath[fullPath]
+			}
+			etag, _ := resolveObjectMeta(fullPath, entry, preloaded, preloadedKnown)
 			item := &gofakes3.Content{
 				// Key:          gofakes3.URLEncode(objectPath),
 				Key:          objectPath,
 				LastModified: gofakes3.NewContentTime(entry.ModTime()),
-				ETag:         getFileHash(entry),
+				ETag:         etag,
 				Size:         entry.GetSize(),
 				StorageClass: gofakes3.StorageStandard,
 			}
