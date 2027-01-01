@@ -95,7 +95,7 @@ type s3MetaDeltaSegment struct {
 }
 
 type deltaCommitReq struct {
-	op   s3MetaDeltaOp
+	ops  []s3MetaDeltaOp
 	done chan error
 }
 
@@ -123,11 +123,13 @@ type s3MetaBackupManager struct {
 	seq                     uint64
 	seqReady                bool
 	lastCompactedSeq        uint64
+	inFlightDeltaSeq        uint64
 	revision                uint64
+	deleteEpoch             uint64
 	restorePending          bool
 	touchedPaths            map[string]struct{}
 	localDeltaSeqs          map[uint64]struct{}
-	pendingDeletes          map[string]struct{}
+	pendingDeletes          map[string]uint64
 	uncompactedSeqs         map[uint64]struct{}
 	lastSyncedRecordsSHA256 string
 	commitInFlight          bool
@@ -136,6 +138,7 @@ type s3MetaBackupManager struct {
 	pendingCommits          []*deltaCommitReq
 
 	started   atomic.Bool
+	runCancel context.CancelFunc
 	dirtyCh   chan struct{}
 	compactCh chan struct{}
 	stopCh    chan struct{}
@@ -312,7 +315,7 @@ func newS3MetaBackupManager(cfg conf.S3MetaBackup) *s3MetaBackupManager {
 	}
 	return &s3MetaBackupManager{
 		cfg: cfg, touchedPaths: map[string]struct{}{}, localDeltaSeqs: map[uint64]struct{}{},
-		pendingDeletes: map[string]struct{}{}, uncompactedSeqs: map[uint64]struct{}{},
+		pendingDeletes: map[string]uint64{}, uncompactedSeqs: map[uint64]struct{}{},
 		dirtyCh: make(chan struct{}, 1), compactCh: make(chan struct{}, 1),
 		stopCh: make(chan struct{}), doneCh: make(chan struct{}),
 	}
@@ -374,18 +377,43 @@ func (m *s3MetaBackupManager) Start(ctx context.Context) {
 			m.setRestorePending(true)
 		}
 	}
-	go m.run(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	m.runCancel = cancel
+	m.mu.Unlock()
+	select {
+	case <-m.stopCh:
+		cancel()
+	default:
+	}
+	go m.run(runCtx)
 }
 
 func (m *s3MetaBackupManager) Stop() {
-	m.stopOnce.Do(func() { close(m.stopCh) })
+	m.stopOnce.Do(func() {
+		close(m.stopCh)
+		m.mu.Lock()
+		cancel := m.runCancel
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	})
 }
 
-// Shutdown drains in-flight Group Commit batches, performs a best-effort final
-// compaction if uncompacted deltas remain, and stops the background worker.
+// Shutdown stops the background worker first (canceling any periodic sync so it
+// cannot outlive Shutdown and race with db.Close()), drains in-flight Group
+// Commit batches, and performs a best-effort final compaction if time remains.
 func (m *s3MetaBackupManager) Shutdown(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	m.Stop()
+	if m.started.Load() {
+		select {
+		case <-m.doneCh:
+		case <-ctx.Done():
+		}
 	}
 waitCommits:
 	for {
@@ -401,18 +429,20 @@ waitCommits:
 			break waitCommits
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	m.mu.Lock()
 	shouldSync := !m.restorePending && len(m.uncompactedSeqs) > 0
 	m.mu.Unlock()
 	if shouldSync {
-		_ = m.SyncNow(ctx)
+		logBackupWarn("final shutdown compaction", m.SyncNow(ctx))
 	}
-	m.Stop()
-	if m.started.Load() {
-		select {
-		case <-m.doneCh:
-		case <-ctx.Done():
-		}
+}
+
+func logBackupWarn(opName string, err error) {
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Warnf("s3 meta backup: %s failed: %v", opName, err)
 	}
 }
 
@@ -437,7 +467,11 @@ func (m *s3MetaBackupManager) run(ctx context.Context) {
 			rCtx, cancel := context.WithTimeout(ctx, defaultMetaBackupRestoreTimeout)
 			_, _, err := m.restoreAndMerge(rCtx)
 			cancel()
-			if err == nil || i+1 >= defaultMetaBackupRestoreAttempts {
+			if err == nil {
+				break
+			}
+			logBackupWarn(fmt.Sprintf("startup auto-restore attempt %d/%d", i+1, defaultMetaBackupRestoreAttempts), err)
+			if i+1 >= defaultMetaBackupRestoreAttempts {
 				break
 			}
 			t := time.NewTimer(defaultMetaBackupRestoreBackoff)
@@ -474,6 +508,7 @@ func (m *s3MetaBackupManager) run(ctx context.Context) {
 			_, _, rerr := m.restoreAndMerge(rCtx)
 			cancel()
 			if rerr != nil {
+				logBackupWarn("auto-restore retry", rerr)
 				retT = time.NewTimer(defaultMetaBackupRetryInterval)
 				retC = retT.C
 				return
@@ -483,6 +518,7 @@ func (m *s3MetaBackupManager) run(ctx context.Context) {
 		err := m.SyncNow(sCtx)
 		cancel()
 		if err != nil {
+			logBackupWarn("compaction sync", err)
 			retT = time.NewTimer(defaultMetaBackupRetryInterval)
 			retC = retT.C
 		}
@@ -579,8 +615,12 @@ func (m *s3MetaBackupManager) ensureSeq(ctx context.Context) error {
 // ApplyAndCommit atomically orders a local SQLite mutation with Group Commit
 // enqueueing under leaf m.mu and waits for the immutable cloud delta segment.
 func (m *s3MetaBackupManager) ApplyAndCommit(ctx context.Context, opItem s3MetaDeltaOp, localDBWrite func() (needCloud bool, err error)) error {
+	return m.applyAndCommit(ctx, []s3MetaDeltaOp{opItem}, localDBWrite)
+}
+
+func (m *s3MetaBackupManager) applyAndCommit(ctx context.Context, ops []s3MetaDeltaOp, localDBWrite func() (needCloud bool, err error)) error {
 	m.mu.Lock()
-	needCloud := true
+	needCloud := len(ops) > 0
 	var err error
 	if localDBWrite != nil {
 		if needCloud, err = localDBWrite(); err != nil {
@@ -588,14 +628,20 @@ func (m *s3MetaBackupManager) ApplyAndCommit(ctx context.Context, opItem s3MetaD
 			return err
 		}
 	}
-	if m.restorePending {
-		addSet(&m.touchedPaths, opItem.Path)
+	hasPendingDel := false
+	for _, opItem := range ops {
+		if m.restorePending {
+			addSet(&m.touchedPaths, opItem.Path)
+		}
+		if opItem.Op == s3MetaOpDelete {
+			_, ok := m.pendingDeletes[opItem.Path]
+			hasPendingDel = hasPendingDel || ok
+		}
 	}
-	_, pendingDel := m.pendingDeletes[opItem.Path]
-	shouldCommit := needCloud || m.restorePending || (opItem.Op == s3MetaOpDelete && pendingDel)
+	shouldCommit := len(ops) > 0 && (needCloud || m.restorePending || hasPendingDel)
 	var req *deltaCommitReq
 	if shouldCommit {
-		req = &deltaCommitReq{op: opItem, done: make(chan error, 1)}
+		req = &deltaCommitReq{ops: ops, done: make(chan error, 1)}
 		m.pendingCommits = append(m.pendingCommits, req)
 		if !m.commitInFlight {
 			m.commitInFlight, m.commitDoneCh = true, make(chan struct{})
@@ -611,13 +657,18 @@ func (m *s3MetaBackupManager) ApplyAndCommit(ctx context.Context, opItem s3MetaD
 		}
 		m.mu.Lock()
 		if err != nil {
-			if opItem.Op == s3MetaOpDelete {
-				addSet(&m.pendingDeletes, opItem.Path)
+			for _, opItem := range ops {
+				if opItem.Op == s3MetaOpDelete {
+					m.deleteEpoch++
+					m.pendingDeletes[opItem.Path] = m.deleteEpoch
+				}
 			}
 			m.mu.Unlock()
 			return err
 		}
-		delete(m.pendingDeletes, opItem.Path)
+		for _, opItem := range ops {
+			delete(m.pendingDeletes, opItem.Path)
+		}
 		m.mu.Unlock()
 	}
 	m.NotifyChanged()
@@ -635,6 +686,7 @@ func (m *s3MetaBackupManager) CommitDelete(ctx context.Context, fp string) error
 
 func (m *s3MetaBackupManager) finishLeaderLocked() {
 	m.commitInFlight = false
+	m.inFlightDeltaSeq = 0
 	ch := m.commitDoneCh
 	m.commitDoneCh = nil
 	m.mu.Unlock()
@@ -680,16 +732,21 @@ func (m *s3MetaBackupManager) runCommitLeader(baseCtx context.Context) {
 			m.finishLeaderLocked()
 			return
 		}
+		m.inFlightDeltaSeq = batch.seq
 		m.mu.Unlock()
 
-		lastIdx := make(map[string]int, len(batch.reqs))
-		for i, r := range batch.reqs {
-			lastIdx[r.op.Path] = i
+		var allOps []s3MetaDeltaOp
+		for _, r := range batch.reqs {
+			allOps = append(allOps, r.ops...)
+		}
+		lastIdx := make(map[string]int, len(allOps))
+		for i, o := range allOps {
+			lastIdx[o.Path] = i
 		}
 		ops := make([]s3MetaDeltaOp, 0, len(lastIdx))
-		for i, r := range batch.reqs {
-			if lastIdx[r.op.Path] == i {
-				ops = append(ops, r.op)
+		for i, o := range allOps {
+			if lastIdx[o.Path] == i {
+				ops = append(ops, o)
 			}
 		}
 		opCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), defaultMetaBackupSyncTimeout)
@@ -705,16 +762,18 @@ func (m *s3MetaBackupManager) runCommitLeader(baseCtx context.Context) {
 			}
 		}
 		cancel()
+		m.mu.Lock()
+		m.inFlightDeltaSeq = 0
+		compact := false
 		if err == nil {
-			m.mu.Lock()
 			if batch.seq > m.lastCompactedSeq {
 				addSet(&m.uncompactedSeqs, batch.seq)
 			}
-			compact := !m.restorePending && len(m.uncompactedSeqs) >= max(m.cfg.CompactDeltas, 1)
-			m.mu.Unlock()
-			if compact {
-				signalCh(m.compactCh)
-			}
+			compact = !m.restorePending && len(m.uncompactedSeqs) >= max(m.cfg.CompactDeltas, 1)
+		}
+		m.mu.Unlock()
+		if compact {
+			signalCh(m.compactCh)
 		}
 		for _, r := range batch.reqs {
 			r.done <- err
@@ -726,7 +785,11 @@ func (m *s3MetaBackupManager) uploadAndVerifyMeta(ctx context.Context, filePath 
 	opCtx, ok := withNearestMeta(ctx, filePath), false
 	defer func() {
 		if !ok {
-			_ = fs.Remove(opCtx, filePath)
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(opCtx), 10*time.Second)
+			defer cancel()
+			if remErr := fs.Remove(cleanCtx, filePath); remErr != nil && !errs.IsObjectNotFound(remErr) {
+				log.Warnf("s3 meta backup: failed to clean up unverified %s: %v", filePath, remErr)
+			}
 		}
 	}()
 	fsStream := &stream.FileStream{
@@ -831,6 +894,7 @@ func (m *s3MetaBackupManager) SyncNow(ctx context.Context) error {
 		m.mu.Unlock()
 		return err
 	}
+	snapDeleteEpoch := m.deleteEpoch
 	sealed := len(m.readyBatches)
 	if len(m.pendingCommits) > 0 {
 		m.seq++
@@ -861,6 +925,20 @@ func (m *s3MetaBackupManager) SyncNow(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	// Never prune a delta segment that runCommitLeader is still uploading or
+	// verifying (or that is still queued in readyBatches), otherwise concurrent
+	// compaction could delete an in-flight delta out from under verification.
+	m.mu.Lock()
+	pruneDeltaCeiling := snapSeq
+	if m.inFlightDeltaSeq > 0 && m.inFlightDeltaSeq-1 < pruneDeltaCeiling {
+		pruneDeltaCeiling = m.inFlightDeltaSeq - 1
+	}
+	for _, rb := range m.readyBatches {
+		if rb.seq > 0 && rb.seq-1 < pruneDeltaCeiling {
+			pruneDeltaCeiling = rb.seq - 1
+		}
+	}
+	m.mu.Unlock()
 	if snaps, deltas, _, lerr := listStoreEntries(opCtx, storeDir); lerr == nil {
 		for _, s := range snaps {
 			if s.seq < snapSeq {
@@ -868,7 +946,7 @@ func (m *s3MetaBackupManager) SyncNow(ctx context.Context) error {
 			}
 		}
 		for _, d := range deltas {
-			if d.seq <= snapSeq {
+			if d.seq <= pruneDeltaCeiling {
 				_ = fs.Remove(opCtx, path.Join(storeDir, d.name))
 			}
 		}
@@ -878,6 +956,11 @@ func (m *s3MetaBackupManager) SyncNow(ctx context.Context) error {
 	for d := range m.uncompactedSeqs {
 		if d <= snapSeq {
 			delete(m.uncompactedSeqs, d)
+		}
+	}
+	for p, ep := range m.pendingDeletes {
+		if ep <= snapDeleteEpoch {
+			delete(m.pendingDeletes, p)
 		}
 	}
 	m.mu.Unlock()
@@ -966,11 +1049,11 @@ func (m *s3MetaBackupManager) restoreAndMerge(ctx context.Context) (int, bool, e
 		}
 		raw, derr := m.downloadMeta(opCtx, path.Join(storeDir, d.name))
 		if derr != nil {
-			return 0, false, derr
+			return 0, false, fmt.Errorf("s3 meta backup: download delta %s: %w", d.name, derr)
 		}
 		seg, verr := UnmarshalAndVerifyS3MetaDelta(raw)
 		if verr != nil {
-			return 0, false, verr
+			return 0, false, fmt.Errorf("s3 meta backup: verify delta %s: %w", d.name, verr)
 		}
 		for _, o := range seg.Ops {
 			if o.Op == s3MetaOpPut && o.Record != nil {

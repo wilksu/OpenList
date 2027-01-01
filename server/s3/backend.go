@@ -294,44 +294,49 @@ func (b *s3Backend) PutObject(
 	input io.Reader, size int64,
 ) (result gofakes3.PutObjectResult, err error) {
 	isDir := strings.HasSuffix(objectName, "/")
-	if !isDir {
+	body := input
+	md5Hasher := md5.New()
+	var (
+		md5Hex       string
+		verifiedGCID string
+		staged       *stagedUpload
+	)
+	if !isDir && size >= 0 {
 		if suppliedGCID := extractSuppliedGCID(meta, size); suppliedGCID != "" {
-			staged, err := stageAndVerifyPutBody(input, size, suppliedGCID)
-			if err != nil {
-				return result, err
-			}
+			staged, err = stageAndVerifyPutBody(input, size, suppliedGCID)
+		} else if strings.TrimSpace(getMetaValueCaseInsensitive(meta, "Content-Md5")) != "" {
+			staged, err = stageStreamToFile(input, size, md5Hasher)
+		}
+		if err != nil {
+			return result, err
+		}
+		if staged != nil {
 			defer func() { _ = staged.Close() }()
-
-			fp, _, err := b.putStream(ctx, bucketName, objectName, meta, staged.file, size, staged.gcid)
-			if err != nil {
-				return result, err
+			body, verifiedGCID = staged.file, staged.gcid
+			if staged.md5Hex != "" {
+				md5Hex = staged.md5Hex
+			} else {
+				md5Hex = hex.EncodeToString(md5Hasher.Sum(nil))
 			}
-			etag := fmt.Sprintf("%q", staged.md5Hex)
-			if err := b.persistObjectMeta(ctx, fp, etag, staged.md5Hex, meta, size); err != nil {
-				return result, err
-			}
-			return result, nil
 		}
 	}
-
-	md5Hasher := md5.New()
-	var body io.Reader = input
-	if input != nil {
+	if staged == nil && input != nil {
 		body = io.TeeReader(input, md5Hasher)
 	}
-	fp, isDir, err := b.putStream(ctx, bucketName, objectName, meta, body, size, "")
+	fp, isDir, err := b.putStream(ctx, bucketName, objectName, meta, body, size, verifiedGCID)
 	if err != nil {
 		return result, err
 	}
 	if !isDir {
-		if body != nil {
-			if _, err := utils.CopyWithBuffer(io.Discard, body); err != nil {
-				return result, err
+		if staged == nil {
+			if body != nil {
+				if _, err := utils.CopyWithBuffer(io.Discard, body); err != nil {
+					return result, err
+				}
 			}
+			md5Hex = hex.EncodeToString(md5Hasher.Sum(nil))
 		}
-		md5Hex := hex.EncodeToString(md5Hasher.Sum(nil))
-		etag := fmt.Sprintf("%q", md5Hex)
-		if err := b.persistObjectMeta(ctx, fp, etag, md5Hex, meta, size); err != nil {
+		if err := b.persistObjectMeta(ctx, fp, fmt.Sprintf("%q", md5Hex), md5Hex, meta, size); err != nil {
 			return result, err
 		}
 	}
@@ -441,23 +446,46 @@ func (b *s3Backend) putStream(
 	return fp, false, nil
 }
 
-// DeleteMulti deletes multiple objects in a single request.
+// DeleteMulti deletes multiple objects in a single request, batching persisted
+// metadata deletions into one DB transaction and one cloud delta segment.
 func (b *s3Backend) DeleteMulti(ctx context.Context, bucketName string, objects ...string) (result gofakes3.MultiDeleteResult, rerr error) {
+	bucket, err := getBucketByName(bucketName)
+	if err != nil {
+		return result, err
+	}
+	type pendingDeleted struct {
+		key, fp string
+		existed bool
+	}
+	pending := make([]pendingDeleted, 0, len(objects))
+	fps := make([]string, 0, len(objects))
 	for _, object := range objects {
-		if err := b.deleteObject(ctx, bucketName, object); err != nil {
+		fp, existed, err := b.deleteStorageObject(ctx, bucket.Path, object)
+		if err != nil {
 			log.Errorf("delete object failed: %v", err)
-			result.Error = append(result.Error, gofakes3.ErrorResult{
-				Code:    gofakes3.ErrInternal,
-				Message: gofakes3.ErrInternal.Message(),
-				Key:     object,
-			})
-		} else {
-			result.Deleted = append(result.Deleted, gofakes3.ObjectID{
-				Key: object,
-			})
+			result.Error = append(result.Error, gofakes3.ErrorResult{Code: gofakes3.ErrInternal, Message: gofakes3.ErrInternal.Message(), Key: object})
+			continue
+		}
+		pending = append(pending, pendingDeleted{key: object, fp: fp, existed: existed})
+		fps = append(fps, fp)
+	}
+	if len(pending) == 0 {
+		return result, nil
+	}
+	if err := b.deleteObjectMeta(ctx, fps...); err != nil {
+		log.Errorf("delete objects metadata failed: %v", err)
+		for _, item := range pending {
+			result.Error = append(result.Error, gofakes3.ErrorResult{Code: gofakes3.ErrInternal, Message: gofakes3.ErrInternal.Message(), Key: item.key})
+		}
+		return result, nil
+	}
+	cleanDirs := conf.Conf != nil && conf.Conf.S3.CleanEmptyDirs
+	for _, item := range pending {
+		result.Deleted = append(result.Deleted, gofakes3.ObjectID{Key: item.key})
+		if cleanDirs && item.existed {
+			b.cleanEmptyParentDirs(withNearestMeta(ctx, item.fp), bucket.Path, item.fp)
 		}
 	}
-
 	return result, nil
 }
 
@@ -466,36 +494,41 @@ func (b *s3Backend) DeleteObject(ctx context.Context, bucketName, objectName str
 	return result, b.deleteObject(ctx, bucketName, objectName)
 }
 
-// deleteObject deletes the object from the filesystem.
-func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName string) error {
-	bucket, err := getBucketByName(bucketName)
+func (b *s3Backend) deleteStorageObject(ctx context.Context, bucketPath, objectName string) (fp string, existed bool, err error) {
+	fp, err = resolveBucketObjectPath(bucketPath, objectName)
 	if err != nil {
-		return err
-	}
-	bucketPath := bucket.Path
-
-	fp, err := resolveBucketObjectPath(bucketPath, objectName)
-	if err != nil {
-		return err
+		return "", false, err
 	}
 	metaCtx := withNearestMeta(ctx, fp)
 	// S3 does not report an error when attempting to delete a key that does not exist, so
 	// we need to skip IsNotExist errors.
 	if _, err := fs.Get(metaCtx, fp, &fs.GetArgs{}); err != nil {
 		if errs.IsObjectNotFound(err) {
-			return b.deleteObjectMeta(ctx, fp)
+			return fp, false, nil
 		}
+		return "", false, err
+	}
+	if err := fs.Remove(metaCtx, fp); err != nil && !errs.IsObjectNotFound(err) {
+		return "", false, err
+	}
+	return fp, true, nil
+}
+
+// deleteObject deletes the object from the filesystem.
+func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName string) error {
+	bucket, err := getBucketByName(bucketName)
+	if err != nil {
 		return err
 	}
-
-	if err := fs.Remove(metaCtx, fp); err != nil && !errs.IsObjectNotFound(err) {
+	fp, existed, err := b.deleteStorageObject(ctx, bucket.Path, objectName)
+	if err != nil {
 		return err
 	}
 	if err := b.deleteObjectMeta(ctx, fp); err != nil {
 		return err
 	}
-	if conf.Conf != nil && conf.Conf.S3.CleanEmptyDirs {
-		b.cleanEmptyParentDirs(metaCtx, bucketPath, fp)
+	if existed && conf.Conf != nil && conf.Conf.S3.CleanEmptyDirs {
+		b.cleanEmptyParentDirs(withNearestMeta(ctx, fp), bucket.Path, fp)
 	}
 	return nil
 }

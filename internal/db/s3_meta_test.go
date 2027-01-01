@@ -166,4 +166,14 @@ func TestS3ObjectMetaCRUDAndReplaceAll(t *testing.T) {
 	if err != nil || got3.ETag != `"ccc"` || got3.Size != 30 {
 		t.Fatalf("missing row was not inserted by merge: (%+v, %v)", got3, err)
 	}
+
+	// Batch delete deduplicates paths and returns exact deleted row count.
+	batchDeleted, err := DeleteS3ObjectMetaCount("/b/1.txt", "/b/3.txt", "/b/1.txt", "/b/missing.txt")
+	if err != nil || batchDeleted != 2 {
+		t.Fatalf("DeleteS3ObjectMetaCount batch = (%d, %v), want (2, nil)", batchDeleted, err)
+	}
+	remaining, err := ListAllS3ObjectMeta()
+	if err != nil || len(remaining) != 1 || remaining[0].Path != "/b/2.txt" {
+		t.Fatalf("after batch delete remaining = (%+v, %v), want only /b/2.txt", remaining, err)
+	}
 }

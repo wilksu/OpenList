@@ -809,3 +809,230 @@ func TestS3ManagedServerShutdownCompactsAndStopsWorkers(t *testing.T) {
 		t.Fatalf("expected 0 deltas after Shutdown compaction, got %v", deltas)
 	}
 }
+
+func TestS3MetaSyncNowDoesNotPruneInFlightDeltaDuringVerification(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupMultipartBackend(t)
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	deltaLinkEntered := make(chan struct{})
+	releaseDeltaLink := make(chan struct{})
+	var enterOnce sync.Once
+
+	backupMount, backupRoot := mountHookStorage(t, "TestInFlightDeltaPruneDriver", "_inflight", localDriverHooks{
+		link: func(ctx context.Context, d *local.Local, file model.Obj, args model.LinkArgs) (*model.Link, error) {
+			if strings.HasPrefix(file.GetName(), "delta-") {
+				enterOnce.Do(func() { close(deltaLinkEntered) })
+				<-releaseDeltaLink
+			}
+			return d.Link(ctx, file, args)
+		},
+	})
+
+	mgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable:        true,
+		Path:          backupMount + "/store",
+		AutoRestore:   false,
+		CompactDeltas: 32,
+	})
+	b.metaBackup = mgr
+
+	// Seed a failed delete entry so we also verify SyncNow clears covered pendingDeletes.
+	mgr.mu.Lock()
+	mgr.deleteEpoch++
+	mgr.pendingDeletes["/stale/deleted"] = mgr.deleteEpoch
+	mgr.mu.Unlock()
+
+	putErrCh := make(chan error, 1)
+	go func() {
+		_, err := b.PutObject(ctx, "mp", "race.txt", map[string]string{"X-Amz-Meta-R": "1"}, strings.NewReader("in-flight-delta"), 15)
+		putErrCh <- err
+	}()
+
+	select {
+	case <-deltaLinkEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for delta verification Link")
+	}
+
+	// Run SyncNow while delta-1 is paused right before downloadMeta verification.
+	// Without inFlightDeltaSeq protection, SyncNow would prune delta-1 and fail PutObject with 500.
+	if err := mgr.SyncNow(ctx); err != nil {
+		close(releaseDeltaLink)
+		t.Fatalf("concurrent SyncNow failed: %v", err)
+	}
+	storeDir := filepath.Join(backupRoot, "store")
+	if deltas := listDiskStoreFiles(t, storeDir, "delta-"); len(deltas) != 1 {
+		close(releaseDeltaLink)
+		t.Fatalf("expected SyncNow to preserve in-flight delta, got %v", deltas)
+	}
+	if snaps := listDiskStoreFiles(t, storeDir, "snapshot-"); len(snaps) != 1 {
+		close(releaseDeltaLink)
+		t.Fatalf("expected 1 snapshot after SyncNow, got %v", snaps)
+	}
+
+	close(releaseDeltaLink)
+	if err := <-putErrCh; err != nil {
+		t.Fatalf("PutObject failed because concurrent SyncNow pruned in-flight delta: %v", err)
+	}
+
+	mgr.mu.Lock()
+	_, stillPending := mgr.pendingDeletes["/stale/deleted"]
+	mgr.mu.Unlock()
+	if stillPending {
+		t.Fatal("expected SyncNow to clear covered pendingDeletes entry")
+	}
+
+	// A subsequent compaction (after in-flight delta finished) cleans up the superseded delta.
+	if _, err := b.PutObject(ctx, "mp", "after.txt", nil, strings.NewReader("after"), 5); err != nil {
+		t.Fatalf("2nd PutObject: %v", err)
+	}
+	if err := mgr.SyncNow(ctx); err != nil {
+		t.Fatalf("2nd SyncNow: %v", err)
+	}
+	if deltas := listDiskStoreFiles(t, storeDir, "delta-"); len(deltas) != 0 {
+		t.Fatalf("expected 0 deltas after 2nd SyncNow, got %v", deltas)
+	}
+}
+
+func TestS3MetaUploadAndVerifyCleansUpOnCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	backupMount, backupRoot := mountHookStorage(t, "TestCanceledVerifyCleanupDriver", "_cancelcleanup", localDriverHooks{
+		link: func(linkCtx context.Context, d *local.Local, file model.Obj, args model.LinkArgs) (*model.Link, error) {
+			cancel()
+			return nil, context.Canceled
+		},
+	})
+
+	mgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable: true,
+		Path:   backupMount + "/store",
+	})
+	storeDir := filepath.Join(backupRoot, "store")
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gz, _, fSHA, fGCID, err := MarshalS3MetaDelta([]s3MetaDeltaOp{{Op: s3MetaOpDelete, Path: "/mp/a.txt"}}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := backupMount + "/store/" + deltaFilename(1)
+	if err := mgr.uploadAndVerifyMeta(ctx, target, gz, fGCID, fSHA, nil); err == nil {
+		t.Fatal("expected uploadAndVerifyMeta to fail when context cancels during verification")
+	}
+	if leftover := listDiskStoreFiles(t, storeDir, "delta-"); len(leftover) != 0 {
+		t.Fatalf("expected failed delta to be cleaned up even when opCtx was canceled, leftover=%v", leftover)
+	}
+}
+
+func TestS3DeleteMultiBatchesMetadataIntoSingleDelta(t *testing.T) {
+	ctx := context.Background()
+	b, _ := setupMultipartBackend(t)
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	backupMount := "/" + sanitizeTestName(t.Name()) + "_delmulti"
+	backupRoot := mountLocalStorage(t, "Local", backupMount, true)
+
+	mgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable:        true,
+		Path:          backupMount + "/store",
+		AutoRestore:   true,
+		CompactDeltas: 32,
+	})
+	b.metaBackup = mgr
+
+	const nKeys = 8
+	keys := make([]string, nKeys)
+	for i := 0; i < nKeys; i++ {
+		keys[i] = fmt.Sprintf("batch/f-%02d.txt", i)
+		if _, err := b.PutObject(ctx, "mp", keys[i], map[string]string{"X-Amz-Meta-I": fmt.Sprintf("%d", i)}, strings.NewReader("payload"), 7); err != nil {
+			t.Fatalf("PutObject %s: %v", keys[i], err)
+		}
+	}
+	if err := mgr.SyncNow(ctx); err != nil {
+		t.Fatalf("SyncNow before DeleteMulti: %v", err)
+	}
+	storeDir := filepath.Join(backupRoot, "store")
+	if deltas := listDiskStoreFiles(t, storeDir, "delta-"); len(deltas) != 0 {
+		t.Fatalf("expected 0 deltas after SyncNow, got %v", deltas)
+	}
+
+	res, err := b.DeleteMulti(ctx, "mp", keys...)
+	if err != nil {
+		t.Fatalf("DeleteMulti: %v", err)
+	}
+	if len(res.Error) != 0 || len(res.Deleted) != nKeys {
+		t.Fatalf("DeleteMulti result = (deleted=%d, errors=%+v), want %d deleted and 0 errors", len(res.Deleted), res.Error, nKeys)
+	}
+
+	// All 8 metadata deletions must be batched into a single cloud delta file.
+	deltas := listDiskStoreFiles(t, storeDir, "delta-")
+	if len(deltas) != 1 {
+		t.Fatalf("expected DeleteMulti to emit exactly 1 delta segment for %d keys, got %v", nKeys, deltas)
+	}
+	if cnt, err := db.CountS3ObjectMeta(); err != nil || cnt != 0 {
+		t.Fatalf("CountS3ObjectMeta after DeleteMulti = (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// Replaying snapshot + single delete delta onto a fresh DB must yield 0 rows.
+	mgr2 := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable:      true,
+		Path:        backupMount + "/store",
+		AutoRestore: true,
+	})
+	restored, ok, err := mgr2.MaybeAutoRestore(ctx)
+	if err != nil || !ok || restored != 0 {
+		t.Fatalf("MaybeAutoRestore after DeleteMulti = (%d, %v, %v), want (0, true, nil)", restored, ok, err)
+	}
+	if cnt, err := db.CountS3ObjectMeta(); err != nil || cnt != 0 {
+		t.Fatalf("CountS3ObjectMeta after restore = (%d, %v), want (0, nil)", cnt, err)
+	}
+}
+
+func TestS3MetaBackupShutdownCancelsBackgroundSync(t *testing.T) {
+	if err := db.ReplaceAllS3ObjectMeta(nil); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	var once sync.Once
+
+	backupMount, _ := mountHookStorage(t, "TestShutdownCancelDriver", "_shutcancel", localDriverHooks{
+		list: func(ctx context.Context, d *local.Local, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
+			once.Do(func() { close(entered) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+
+	mgr := newS3MetaBackupManager(conf.S3MetaBackup{
+		Enable:        true,
+		Path:          backupMount + "/store",
+		AutoRestore:   false,
+		CompactDeltas: 1,
+	})
+	mgr.Start(context.Background())
+	signalCh(mgr.compactCh)
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for background SyncNow to start")
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	mgr.Shutdown(shutCtx)
+
+	select {
+	case <-mgr.doneCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected Shutdown to cancel background run() goroutine promptly")
+	}
+}

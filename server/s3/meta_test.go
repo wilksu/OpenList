@@ -3,6 +3,8 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"os"
@@ -459,5 +461,51 @@ func TestS3WritePathsPropagateMetaPersistErrorAndMultipartStaysRetryable(t *test
 	head, err := b.HeadObject(ctx, "mp", "mp-retry.bin")
 	if err != nil || head.ETag != finalETag || head.Metadata["X-Amz-Meta-Tag"] != "retry-ok" {
 		t.Fatalf("HeadObject after multipart retry = (%+v, %v), want ETag=%q tag=retry-ok", head, err, finalETag)
+	}
+}
+
+func TestHTTPPutOverwriteWithBadContentMD5PreservesOriginal(t *testing.T) {
+	ctx := context.Background()
+	_, _ = setupMultipartBackend(t)
+
+	h, err := NewServer(ctx)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	orig := "original-content-preserved"
+	origSum := md5.Sum([]byte(orig))
+	origMD5B64 := base64.StdEncoding.EncodeToString(origSum[:])
+	putOrig := doHTTP(h, http.MethodPut, "/mp/md5-safe.txt", orig, map[string]string{
+		"Content-MD5":     origMD5B64,
+		"X-Amz-Meta-Keep": "yes",
+	})
+	if putOrig.Code != http.StatusOK {
+		t.Fatalf("initial PUT status = %d body=%s", putOrig.Code, putOrig.Body.String())
+	}
+	origETag := putOrig.Header().Get("ETag")
+
+	// Overwrite with mismatched Content-MD5 must fail with 400 BadDigest and leave original intact.
+	wrongSum := md5.Sum([]byte("completely-different"))
+	badOverwrite := doHTTP(h, http.MethodPut, "/mp/md5-safe.txt", "corrupted-overwrite-payload", map[string]string{
+		"Content-MD5":     base64.StdEncoding.EncodeToString(wrongSum[:]),
+		"X-Amz-Meta-Keep": "no",
+	})
+	if badOverwrite.Code != http.StatusBadRequest || !strings.Contains(badOverwrite.Body.String(), "BadDigest") {
+		t.Fatalf("bad Content-MD5 overwrite = (%d, %s), want 400 BadDigest", badOverwrite.Code, badOverwrite.Body.String())
+	}
+
+	getRec := doHTTP(h, http.MethodGet, "/mp/md5-safe.txt", "", nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET after rejected overwrite = %d body=%s", getRec.Code, getRec.Body.String())
+	}
+	if getRec.Body.String() != orig {
+		t.Fatalf("GET body = %q, want original %q", getRec.Body.String(), orig)
+	}
+	if getRec.Header().Get("ETag") != origETag {
+		t.Fatalf("GET ETag = %q, want original %q", getRec.Header().Get("ETag"), origETag)
+	}
+	if getRec.Header().Get("X-Amz-Meta-Keep") != "yes" {
+		t.Fatalf("GET X-Amz-Meta-Keep = %q, want yes", getRec.Header().Get("X-Amz-Meta-Keep"))
 	}
 }

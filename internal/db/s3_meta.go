@@ -86,14 +86,41 @@ func UpsertS3ObjectMeta(meta *model.S3ObjectMeta) error {
 	}).Create(meta).Error)
 }
 
-// DeleteS3ObjectMetaCount removes persisted S3 metadata for an exact path and
-// returns the number of deleted rows.
-func DeleteS3ObjectMetaCount(path string) (int64, error) {
-	if db == nil {
+// DeleteS3ObjectMetaCount removes persisted S3 metadata for one or more exact
+// virtual paths and returns the total number of deleted rows.
+func DeleteS3ObjectMetaCount(paths ...string) (int64, error) {
+	if db == nil || len(paths) == 0 {
 		return 0, nil
 	}
-	res := db.Where("path_hash = ? AND path = ?", model.HashS3ObjectPath(path), path).Delete(&model.S3ObjectMeta{})
-	return res.RowsAffected, errors.WithStack(res.Error)
+	if len(paths) == 1 {
+		res := db.Where("path_hash = ? AND path = ?", model.HashS3ObjectPath(paths[0]), paths[0]).Delete(&model.S3ObjectMeta{})
+		return res.RowsAffected, errors.WithStack(res.Error)
+	}
+	seen := make(map[string]struct{}, len(paths))
+	uniqPaths := make([]string, 0, len(paths))
+	uniqHashes := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		uniqPaths = append(uniqPaths, p)
+		uniqHashes = append(uniqHashes, model.HashS3ObjectPath(p))
+	}
+	const deleteChunkSize = 200
+	var total int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(uniqHashes); start += deleteChunkSize {
+			end := min(start+deleteChunkSize, len(uniqHashes))
+			res := tx.Where("path_hash IN ? AND path IN ?", uniqHashes[start:end], uniqPaths[start:end]).Delete(&model.S3ObjectMeta{})
+			if res.Error != nil {
+				return errors.Wrap(res.Error, "failed to batch delete s3 object metadata")
+			}
+			total += res.RowsAffected
+		}
+		return nil
+	})
+	return total, err
 }
 
 // DeleteS3ObjectMeta removes persisted S3 metadata for an exact path.

@@ -224,12 +224,22 @@ func (b *s3Backend) persistObjectMeta(ctx context.Context, fp, etag, md5Hex stri
 	return err
 }
 
-func (b *s3Backend) deleteObjectMeta(ctx context.Context, fp string) error {
+func (b *s3Backend) deleteObjectMeta(ctx context.Context, fps ...string) error {
+	if len(fps) == 0 {
+		return nil
+	}
 	var err error
 	if b != nil && b.metaBackup != nil {
-		err = b.metaBackup.ApplyAndCommit(ctx, s3MetaDeltaOp{Op: s3MetaOpDelete, Path: fp}, func() (bool, error) { n, e := db.DeleteS3ObjectMetaCount(fp); return n > 0, e })
+		ops := make([]s3MetaDeltaOp, len(fps))
+		for i, fp := range fps {
+			ops[i] = s3MetaDeltaOp{Op: s3MetaOpDelete, Path: fp}
+		}
+		err = b.metaBackup.applyAndCommit(ctx, ops, func() (bool, error) {
+			n, e := db.DeleteS3ObjectMetaCount(fps...)
+			return n > 0, e
+		})
 	} else {
-		_, err = db.DeleteS3ObjectMetaCount(fp)
+		_, err = db.DeleteS3ObjectMetaCount(fps...)
 	}
 	if err == nil {
 		b.notifyMetaChanged()
